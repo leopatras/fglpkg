@@ -19,7 +19,7 @@ FGLPKG ?= fglpkg
 install:
 	$(FGLPKG) install
 
-build:
+build: install
 	eval "$$($(FGLPKG) env)" && fglform -M imgdemo.per && fglcomp -M imgdemo.4gl
 
 run: build

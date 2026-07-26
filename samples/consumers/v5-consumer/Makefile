@@ -28,7 +28,7 @@ install: $(FGLPKG)
 update: $(FGLPKG)
 	$(FGLPKG) update
 
-run: $(FGLPKG)
+run: install
 	eval "$$($(FGLPKG) env)" && fglcomp -M consumer.4gl && fglrun consumer.42m
 
 # build the Go reference binary on demand

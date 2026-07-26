@@ -17,7 +17,7 @@ FGLPKG ?= fglpkg
 install:
 	$(FGLPKG) install
 
-run:
+run: install
 	eval "$$($(FGLPKG) env)" && fglcomp -M d.4gl && fglrun d.42m
 
 clean:

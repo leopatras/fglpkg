@@ -20,7 +20,7 @@ FGLPKG ?= $(REPO)/bin/fglpkg-go
 install: $(FGLPKG)
 	$(FGLPKG) install
 
-run: $(FGLPKG)
+run: install
 	eval "$$($(FGLPKG) env)" && fglcomp -M consumer.4gl && fglrun consumer.42m
 
 # build the Go reference binary on demand
