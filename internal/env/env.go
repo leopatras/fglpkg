@@ -209,43 +209,39 @@ func (g *Generator) buildFGLLDPATH() (string, error) {
 	return strings.Join(parts, sep), nil
 }
 
-// buildJavaClasspath returns the fglpkg-managed CLASSPATH entries by
-// scanning the jars directory for all .jar files.  Local project jars
-// (.fglpkg/jars/) are included with higher priority than global jars.
-// The existing CLASSPATH value is preserved at eval time via prependExportLine.
+// buildJavaClasspath returns the fglpkg-managed CLASSPATH entries: one
+// classpathAnchorPath entry per jars directory that actually has jars
+// (local project jars first, then global), rather than every individual
+// jar's own path — see classpathAnchorPath's doc comment for why. The
+// existing CLASSPATH value is preserved at eval time via prependExportLine.
 func (g *Generator) buildJavaClasspath() (string, error) {
 	sep := pathSeparator()
-	seen := make(map[string]bool)
-	var jars []string
+	var anchors []string
 
-	addJarsFrom := func(dir string) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".jar") {
-				p := filepath.Join(dir, e.Name())
-				if !seen[p] {
-					jars = append(jars, p)
-					seen[p] = true
-				}
-			}
-		}
-	}
-
-	// Local project jars (higher priority).
 	localJars := filepath.Join(".", ".fglpkg", "jars")
-	if abs, err := filepath.Abs(localJars); err == nil {
-		if abs != g.jarsDir {
-			addJarsFrom(abs)
+	localAbs, err := filepath.Abs(localJars)
+	if err != nil {
+		return "", err
+	}
+	if localAbs != g.jarsDir {
+		anchor, err := classpathAnchorPath(localAbs)
+		if err != nil {
+			return "", err
+		}
+		if anchor != "" {
+			anchors = append(anchors, anchor)
 		}
 	}
 
-	// Global jars.
-	addJarsFrom(g.jarsDir)
+	globalAnchor, err := classpathAnchorPath(g.jarsDir)
+	if err != nil {
+		return "", err
+	}
+	if globalAnchor != "" {
+		anchors = append(anchors, globalAnchor)
+	}
 
-	return strings.Join(jars, sep), nil
+	return strings.Join(anchors, sep), nil
 }
 
 // GenerateLocal returns export lines using only the local project's
@@ -254,7 +250,7 @@ func (g *Generator) GenerateLocal() ([]string, error) {
 	var lines []string
 
 	localPkgs := filepath.Join(".", ".fglpkg", "packages")
-	fglldpath, err := g.buildPathsFrom(localPkgs, true)
+	fglldpath, err := g.buildPathsFrom(localPkgs)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +259,7 @@ func (g *Generator) GenerateLocal() ([]string, error) {
 	}
 
 	localJars := filepath.Join(".", ".fglpkg", "jars")
-	classpath, err := g.buildPathsFrom(localJars, false)
+	classpath, err := classpathAnchorPath(localJars)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +290,7 @@ func (g *Generator) GenerateLocal() ([]string, error) {
 func (g *Generator) GenerateGlobal() ([]string, error) {
 	var lines []string
 
-	fglldpath, err := g.buildPathsFrom(g.packagesDir, true)
+	fglldpath, err := g.buildPathsFrom(g.packagesDir)
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +298,7 @@ func (g *Generator) GenerateGlobal() ([]string, error) {
 		lines = append(lines, g.prependExportLine("FGLLDPATH", fglldpath))
 	}
 
-	classpath, err := g.buildPathsFrom(g.jarsDir, false)
+	classpath, err := classpathAnchorPath(g.jarsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +326,7 @@ func (g *Generator) GenerateGST() ([]string, error) {
 	var lines []string
 
 	localPkgs := filepath.Join(".", ".fglpkg", "packages")
-	fglldpath, err := g.buildGSTPaths(localPkgs, true)
+	fglldpath, err := g.buildGSTPaths(localPkgs)
 	if err != nil {
 		return nil, err
 	}
@@ -339,11 +335,12 @@ func (g *Generator) GenerateGST() ([]string, error) {
 	}
 
 	localJars := filepath.Join(".", ".fglpkg", "jars")
-	classpath, err := g.buildGSTPaths(localJars, false)
+	anchor, err := classpathAnchorPath(localJars)
 	if err != nil {
 		return nil, err
 	}
-	if classpath != "" {
+	if anchor != "" {
+		classpath := "$(ProjectDir)/.fglpkg/jars/" + classpathAnchorName
 		lines = append(lines, fmt.Sprintf("CLASSPATH=%s;$(CLASSPATH)", classpath))
 	}
 
@@ -360,9 +357,10 @@ func (g *Generator) GenerateGST() ([]string, error) {
 	return lines, nil
 }
 
-// buildPathsFrom scans a directory and returns paths joined by the OS separator.
-// If isDirs is true, it collects subdirectories; otherwise, it collects .jar files.
-func (g *Generator) buildPathsFrom(dir string, isDirs bool) (string, error) {
+// buildPathsFrom scans a directory and returns its subdirectories' paths
+// joined by the OS separator (used for FGLLDPATH; CLASSPATH goes through
+// classpathAnchorPath instead, see its doc comment).
+func (g *Generator) buildPathsFrom(dir string) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", nil
@@ -378,18 +376,18 @@ func (g *Generator) buildPathsFrom(dir string, isDirs bool) (string, error) {
 	sep := pathSeparator()
 	var parts []string
 	for _, e := range entries {
-		if isDirs && e.IsDir() {
-			parts = append(parts, filepath.Join(abs, e.Name()))
-		} else if !isDirs && !e.IsDir() && strings.HasSuffix(e.Name(), ".jar") {
+		if e.IsDir() {
 			parts = append(parts, filepath.Join(abs, e.Name()))
 		}
 	}
 	return strings.Join(parts, sep), nil
 }
 
-// buildGSTPaths scans a directory and returns paths in Genero Studio format,
-// using $(ProjectDir) as the base and ; as the separator.
-func (g *Generator) buildGSTPaths(dir string, isDirs bool) (string, error) {
+// buildGSTPaths scans a directory and returns its subdirectories' paths in
+// Genero Studio format, using $(ProjectDir) as the base and ; as the
+// separator (used for FGLLDPATH; CLASSPATH goes through classpathAnchorPath
+// instead, see its doc comment).
+func (g *Generator) buildGSTPaths(dir string) (string, error) {
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return "", nil
@@ -400,10 +398,8 @@ func (g *Generator) buildGSTPaths(dir string, isDirs bool) (string, error) {
 
 	var parts []string
 	for _, e := range entries {
-		if isDirs && e.IsDir() {
+		if e.IsDir() {
 			parts = append(parts, "$(ProjectDir)/.fglpkg/packages/"+e.Name())
-		} else if !isDirs && !e.IsDir() && strings.HasSuffix(e.Name(), ".jar") {
-			parts = append(parts, "$(ProjectDir)/.fglpkg/jars/"+e.Name())
 		}
 	}
 	return strings.Join(parts, ";"), nil
