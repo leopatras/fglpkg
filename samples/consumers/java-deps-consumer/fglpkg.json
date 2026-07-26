@@ -1,0 +1,16 @@
+{
+  "name": "sample-java-deps-consumer",
+  "version": "1.0.0",
+  "description": "fglpkg sample consumer demonstrating Java dependency support: jackson-core + jackson-databind (sharing groupId com.fasterxml.jackson.core, plus its own jackson-annotations dependency -- fglpkg does no transitive Java resolution, so it must be declared explicitly) and guava (unrelated groupId com.google.guava). Mirrors the Maven copy-dependencies/build-classpath samples discussed for GIS-384.",
+  "author": "fglpkg samples",
+  "license": "MIT",
+  "genero": "*",
+  "dependencies": {
+    "java": [
+      { "groupId": "com.fasterxml.jackson.core", "artifactId": "jackson-core", "version": "2.17.2" },
+      { "groupId": "com.fasterxml.jackson.core", "artifactId": "jackson-annotations", "version": "2.17.2" },
+      { "groupId": "com.fasterxml.jackson.core", "artifactId": "jackson-databind", "version": "2.17.2" },
+      { "groupId": "com.google.guava", "artifactId": "guava", "version": "33.2.1-jre" }
+    ]
+  }
+}
