@@ -36,11 +36,21 @@ var commands = []command{
 		Name:       "init",
 		Summary:    "Create a new fglpkg.json",
 		ListDetail: " (--template <library|app> to scaffold)",
-		Usage:      "fglpkg init [--template <library|app>]",
+		Usage:      "fglpkg init [--template <library|app>] [--yes]",
 		Long: `FLAGS:
   --template, -t <name>    Scaffold from a built-in template (library|app)
+  --yes, -y                Skip prompts and accept all defaults
 
-Prompts for name, version, description, and author, then writes fglpkg.json.
+Prompts for every field 'fglpkg publish' requires — name, version,
+description, author, license, and repository — then writes fglpkg.json.
+The repository is auto-detected from the git 'origin' remote when present
+(SCP-style remotes are normalised to https) and offered as the default;
+otherwise you are prompted for it. A final prompt offers the optional
+Genero version constraint, showing the detected runtime version.
+
+With --yes, or when stdin is not a terminal (CI, scaffolding), init runs
+non-interactively: it accepts the defaults (directory name, version 0.1.0,
+UNLICENSED, detected repository) without prompting.
 `,
 	},
 	{
@@ -218,8 +228,10 @@ NOTES:
                                   (spdx is reserved for a future release)
 
 NOTES:
-  v1 emits CycloneDX 1.5 JSON, generated from fglpkg.lock. No network
-  calls — output is deterministic given the lockfile.
+  v1 emits CycloneDX 1.5 JSON, generated from fglpkg.lock. No network calls.
+  The serial number is derived from the content, so it is stable across runs
+  for the same lockfile; set SOURCE_DATE_EPOCH for a byte-reproducible
+  timestamp (otherwise the timestamp reflects the current time).
 `,
 	},
 	{
@@ -323,6 +335,27 @@ Builds the same zip 'fglpkg publish' would upload, for local inspection.
 `,
 	},
 	{
+		Name:    "lint",
+		Aliases: []string{"check"},
+		Summary: "Validate fglpkg.json before packing or publishing",
+		Usage:   "fglpkg lint",
+		Long: `Checks fglpkg.json and the package it would produce, printing an
+errors + warnings report. Exits non-zero when any error is found, so it can
+gate CI.
+
+Reports (among others):
+  - malformed or mistyped manifest fields, named in plain language
+  - a 'files' or 'docs' pattern that matches no files
+  - a declared 'program' with no matching staged .42m module
+  - a package that would contain no BDL modules at all (error)
+  - missing publish metadata: description, license, repository, author (warning)
+
+The same validation runs automatically inside 'fglpkg pack' and
+'fglpkg publish', so these problems cannot be skipped. Errors block; warnings
+are advisory and do not stop pack/publish on their own.
+`,
+	},
+	{
 		Name:       "login",
 		Summary:    "Sign in to the registry",
 		ListDetail: " (OAuth browser flow, or --token <PAT>)",
@@ -389,7 +422,7 @@ login".
 		Summary: "Manage monorepo workspaces",
 		Usage:   "fglpkg workspace <init|add|list|info>",
 		Long: `SUBCOMMANDS:
-  init [members...]        Create fglpkg-workspace.json in the current directory
+  init [members...]        Create fglpkg.workspace.json in the current directory
   add <path>               Add a member project to the workspace
   list                     List workspace members
   info                     Print a workspace summary
@@ -406,7 +439,7 @@ login".
 		Long: `SUBCOMMANDS:
   list                     Show configured repositories, priority, auth scheme, and login status
   add <name> <url>         Add a repository descriptor (defaults to type=artifactory)
-  remove <name>            Remove a configured repository
+  remove <name> (rm)       Remove a configured repository
 
 FLAGS (add):
   --type <t>               genero | artifactory (default artifactory)
@@ -457,16 +490,27 @@ specific doc.
 `,
 	},
 	{
-		Name:       "version",
-		Summary:    "Print fglpkg version, or bump package version",
+		Name:    "version",
+		Summary: "Print the fglpkg tool version",
+		Usage:   "fglpkg version",
+		Long: `Prints the fglpkg tool version. Equivalent to 'fglpkg --version' and
+'fglpkg -v'. This command only reports the tool version and never touches
+fglpkg.json — to change the package version, use 'fglpkg bump'.
+`,
+	},
+	{
+		Name:       "bump",
+		Summary:    "Bump the package version in fglpkg.json",
 		ListDetail: "\n(bump = patch|minor|major|prerelease|<semver>, add --git to tag)",
-		Args:       "[bump]",
-		Usage:      "fglpkg version [<patch|minor|major|prerelease|semver>] [--git]",
+		Args:       "<bump>",
+		Usage:      "fglpkg bump <patch|minor|major|prerelease|semver> [--git]",
 		Long: `FLAGS:
   --git                    Stage, commit, and tag the new version
 
-With no arguments, prints the fglpkg tool version. With a bump kind
-(patch|minor|major|prerelease) or an explicit semver, updates fglpkg.json.
+Updates the "version" field of fglpkg.json. Accepts a bump kind
+(patch|minor|major|prerelease) or an explicit semver to set directly.
+With --git, requires a clean working tree, then stages fglpkg.json,
+commits, and creates a v<version> tag.
 `,
 	},
 	{

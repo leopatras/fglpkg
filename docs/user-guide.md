@@ -230,19 +230,23 @@ cd myproject
 fglpkg init
 ```
 
-This interactively prompts for the package name, version, description, and author, then creates a `fglpkg.json` file:
+This interactively prompts for the fields a publishable package needs — name, version, description, author, license (default `UNLICENSED`), and repository — then writes a `fglpkg.json`. The repository is **auto-detected from the project's git `origin` remote** when present (SCP-style remotes like `git@github.com:acme/myproject.git` are normalised to `https://github.com/acme/myproject`) and offered as the default; if there is no git repo or no `origin`, you are prompted for it. A final prompt offers the optional Genero version constraint, showing the detected runtime version — press Enter to skip it, type `current` to pin the current major (e.g. `^6.0.0`), or enter your own constraint.
+
+Pass `--yes` (or run with a non-interactive stdin, e.g. in CI or scaffolding) to skip the prompts and accept the defaults instead of blocking:
+
+```bash
+fglpkg init --yes
+```
+
+A freshly created manifest looks like this (with `repository` filled in from the git remote):
 
 ```json
 {
   "name": "myproject",
   "version": "0.1.0",
-  "description": "",
-  "author": "",
   "license": "UNLICENSED",
-  "dependencies": {
-    "fgl": {},
-    "java": []
-  }
+  "repository": "https://github.com/acme/myproject",
+  "dependencies": {}
 }
 ```
 
@@ -540,11 +544,11 @@ Authentication uses the OAuth/PAT bearer from `fglpkg login` (or `FGLPKG_TOKEN` 
 To publish a new version of a package you own:
 
 ```bash
-fglpkg version patch    # or minor | major | prerelease | <semver>
+fglpkg bump patch    # or minor | major | prerelease | <semver>
 fglpkg publish
 ```
 
-`fglpkg version` bumps the `version` field in `fglpkg.json` (`patch` takes `1.2.3` → `1.2.4`, etc.) and prints a suggested `git tag` command; pass `--git` to have it create the tag for you automatically. Publishing then works exactly like a first release — the CLI picks up the new version from the manifest. This is the same two-command flow regardless of package kind (BDL, JAR-bearing, or pure webcomponent).
+`fglpkg bump` bumps the `version` field in `fglpkg.json` (`patch` takes `1.2.3` → `1.2.4`, etc.) and prints a suggested `git tag` command; pass `--git` to have it create the tag for you automatically. (`fglpkg version` is separate — it only prints the fglpkg tool version.) Publishing then works exactly like a first release — the CLI picks up the new version from the manifest. This is the same two-command flow regardless of package kind (BDL, JAR-bearing, or pure webcomponent).
 
 **Consumers do not pick up the new version automatically.** Once a project has a `fglpkg.lock`, plain `fglpkg install` is a no-op if `fglpkg.json` hasn't changed — it validates the lock against what's on disk and prints `Lock file is up to date... Nothing to install`, even when a newer version satisfying the existing constraint (e.g. `^1.0.0`) now exists on the registry. To fetch it, run:
 
@@ -1101,6 +1105,8 @@ Credentials are stored in `~/.fglpkg/credentials.json` and refreshed automatical
 fglpkg login --token <PAT>
 ```
 
+Running `fglpkg login --token` switches the GI registry to PAT auth: it replaces any OAuth session from a previous browser login, so the token takes effect immediately (no `fglpkg logout` first). Logging in again with `fglpkg login` (no arguments) switches back to OAuth.
+
 ### Checking Your Identity
 
 ```bash
@@ -1290,7 +1296,7 @@ Workspaces let you develop multiple related packages in a single repository. Loc
 fglpkg workspace init packages/myutils packages/dbtools
 ```
 
-This creates a `fglpkg-workspace.json` file. Each listed path should contain its own `fglpkg.json`.
+This creates a `fglpkg.workspace.json` file. Each listed path should contain its own `fglpkg.json`.
 
 ### Adding Members
 

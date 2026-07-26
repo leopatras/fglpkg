@@ -75,11 +75,29 @@ var reader = bufio.NewReader(os.Stdin)
 // privateHint appends a login suggestion to an ErrNotFound when the user has
 // no bearer token. Private packages return 404 indistinguishably from missing
 // packages; we can only hint when auth was never attempted.
-func privateHint(err error, pkg string) error {
+//
+// reg is the registry the package is routed to. When it names a secondary
+// repository (non-empty and not GI), the hint targets that repository's
+// credentials (`fglpkg login --registry <name>`) rather than the GI login,
+// which would be the wrong remedy for an Artifactory-routed package.
+func privateHint(err error, pkg, reg string) error {
 	if !errors.Is(err, registry.ErrNotFound) || registry.Bearer() != "" {
 		return err
 	}
+	if reg != "" && reg != config.GIName {
+		return fmt.Errorf("%w\n  hint: if %q is private, run: fglpkg login --registry %s", err, pkg, reg)
+	}
 	return fmt.Errorf("%w\n  hint: if %q is a private package, run: fglpkg login", err, pkg)
+}
+
+// pinnedRegistry returns the registry a package is pinned to via a manifest
+// `{"version": ..., "registry": ...}` dependency entry, or "" if unpinned (or
+// m is nil). Used to point the not-found hint at the right credentials.
+func pinnedRegistry(m *manifest.Manifest, name string) string {
+	if m == nil {
+		return ""
+	}
+	return collectFGLPins(m)[slugutil.Canonical(name)]
 }
 
 // isValidPackageSlug reports whether a string is a well-formed canonical
@@ -110,6 +128,14 @@ func Execute() error {
 			}
 		}
 		printUsage()
+		return nil
+	}
+
+	// Top-level version flags: `fglpkg --version` / `-v` print the tool version
+	// (the universal CLI convention) and exit, mirroring `fglpkg version`. Handled
+	// here, before the dispatch switch, so they are not routed as subcommands.
+	if cmd == "--version" || cmd == "-v" {
+		fmt.Println(toolVersionLine())
 		return nil
 	}
 
@@ -158,6 +184,8 @@ func Execute() error {
 			return cmdDeprecate(args)
 		case "pack":
 			return cmdPack(args)
+		case "lint", "check":
+			return cmdLint(args)
 		case "login":
 			return cmdLogin(args)
 		case "logout":
@@ -176,6 +204,8 @@ func Execute() error {
 			return cmdDocs(args)
 		case "version":
 			return cmdVersion(args)
+		case "bump":
+			return cmdBump(args)
 		case "self-update", "upgrade":
 			return cmdSelfUpdate(args)
 		case "help", "--help", "-h":
@@ -234,15 +264,10 @@ func semverNewer(current, latest string) bool {
 	return l.GreaterThan(c)
 }
 
-// isTerminal reports whether f is a character device (an interactive terminal),
-// used to keep the update notice out of piped or scripted output.
-func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
-}
+// isTerminal reports whether f is attached to an interactive terminal. Its
+// implementation is platform-specific (see isatty_*.go) because a plain
+// character-device check cannot distinguish a tty from /dev/null; it is used to
+// keep the update notice — and the init prompts — out of piped or scripted use.
 
 // cmdSelfUpdate downloads and installs the latest release (GIS-255), verifying
 // the Ed25519 release signature and SHA-256 before atomically replacing the
@@ -271,7 +296,7 @@ func cmdSelfUpdate(args []string) error {
 // ─── init ─────────────────────────────────────────────────────────────────────
 
 func cmdInit(args []string) error {
-	tmplName, err := parseInitFlags(args)
+	tmplName, yes, err := parseInitFlags(args)
 	if err != nil {
 		return err
 	}
@@ -285,11 +310,32 @@ func cmdInit(args []string) error {
 	if _, err := os.Stat(manifest.Filename); err == nil {
 		return fmt.Errorf("%s already exists in the current directory", manifest.Filename)
 	}
-	name := promptPackageSlug()
-	version := promptPackageVersion()
-	description := promptNonEmptyString("Description")
-	author := promptNonEmptyString("Author")
+
+	// Prompts block on a non-TTY (CI, scaffolding). --yes, or the absence of an
+	// interactive terminal, switches to a non-interactive path that accepts the
+	// defaults for every field without prompting.
+	detectedRepo := detectGitRepository()
+	var name, version, description, author, license, repository, generoConstraint string
+	if yes || !stdinIsTerminal() {
+		name = initDefaultName()
+		version = initDefaultVersion
+		license = initDefaultLicense
+		repository = detectedRepo // may be "" — publish will flag it later
+		// description/author have no sensible default; left empty so the manifest
+		// scaffolds cleanly, and `fglpkg publish` reports what still needs filling.
+	} else {
+		name, version, description, author, license, repository, generoConstraint, err = collectInitFieldsInteractive(detectedRepo)
+		if err != nil {
+			return err
+		}
+	}
+
 	m := manifest.New(name, version, description, author)
+	m.License = license
+	m.Repository = repository
+	if generoConstraint != "" {
+		m.GeneroConstraint = generoConstraint
+	}
 	if tmpl != nil {
 		tmpl.apply(m)
 	}
@@ -305,26 +351,180 @@ func cmdInit(args []string) error {
 	return nil
 }
 
-// parseInitFlags extracts the optional --template/-t value from `init` args.
-// Returns "" when no template was requested.
-func parseInitFlags(args []string) (string, error) {
-	tmpl := ""
+// init default values shared by the interactive prompts and the
+// non-interactive (--yes / non-TTY) path.
+const (
+	initDefaultVersion = "0.1.0"
+	initDefaultLicense = "UNLICENSED"
+)
+
+// collectInitFieldsInteractive runs the `init` prompts and returns the collected
+// fields. Any prompt that reaches end-of-input (Ctrl-D at a terminal, or a
+// redirected/closed stdin) aborts with an error rather than looping, so init
+// never hangs; the error points the user at the non-interactive escape hatch.
+func collectInitFieldsInteractive(detectedRepo string) (name, version, description, author, license, repository, genero string, err error) {
+	if name, err = promptPackageSlug(); err != nil {
+		return
+	}
+	if version, err = promptPackageVersion(); err != nil {
+		return
+	}
+	if description, err = promptNonEmptyString("Description"); err != nil {
+		return
+	}
+	if author, err = promptNonEmptyString("Author"); err != nil {
+		return
+	}
+	if license, err = promptWithDefault("License", initDefaultLicense); err != nil {
+		return
+	}
+	if repository, err = promptRepository(detectedRepo); err != nil {
+		return
+	}
+	genero, err = promptGeneroConstraint()
+	return
+}
+
+// errPromptEOF is returned by the prompt helpers when standard input ends before
+// a value was read. cmdInit turns it into user-facing guidance.
+var errPromptEOF = errors.New("reached end of input before all fields were entered — re-run with --yes to accept defaults non-interactively")
+
+// stdinIsTerminal reports whether standard input is an interactive terminal.
+// It is a variable so tests can force the interactive prompt path.
+var stdinIsTerminal = func() bool { return isTerminal(os.Stdin) }
+
+// initDefaultName returns the default package name used non-interactively: the
+// current directory's basename, which is also what promptPackageSlug offers as
+// its default in interactive mode.
+func initDefaultName() string {
+	return filepathBase()
+}
+
+// detectGitRepository reads remote.origin.url from the git repository in the
+// current directory and normalises it to an https URL. It returns "" when the
+// directory is not a git repository or has no origin remote configured — both
+// cases where init must fall back to prompting the user.
+func detectGitRepository() string {
+	out, err := exec.Command("git", "config", "--get", "remote.origin.url").Output()
+	if err != nil {
+		return ""
+	}
+	return normalizeGitRemoteURL(string(out))
+}
+
+// normalizeGitRemoteURL turns a git remote URL into a browser-usable https URL.
+// It handles SCP-style remotes (git@github.com:owner/repo.git), ssh:// and
+// git:// schemes, and plain https URLs, stripping any trailing ".git". An
+// unrecognised value is returned trimmed but otherwise unchanged.
+func normalizeGitRemoteURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSuffix(s, ".git")
+
+	if !strings.Contains(s, "://") {
+		// SCP-like syntax: [user@]host:path — no scheme, path after a colon.
+		if at := strings.Index(s, "@"); at >= 0 {
+			s = s[at+1:] // drop the leading user@
+		}
+		if colon := strings.Index(s, ":"); colon >= 0 {
+			host := s[:colon]
+			path := strings.TrimPrefix(s[colon+1:], "/")
+			return "https://" + host + "/" + path
+		}
+		return s
+	}
+
+	// ssh:// or git:// → https://, dropping any embedded credentials.
+	if strings.HasPrefix(s, "ssh://") || strings.HasPrefix(s, "git://") {
+		rest := s[strings.Index(s, "://")+3:]
+		if at := strings.Index(rest, "@"); at >= 0 {
+			rest = rest[at+1:]
+		}
+		return "https://" + rest
+	}
+
+	// http(s):// is already usable.
+	return s
+}
+
+// promptRepository asks for the repository URL. When a value was auto-detected
+// from git it is offered as the default (Enter accepts it); otherwise a value
+// is required, since ValidateForPublish needs it and there is nothing to
+// default to.
+func promptRepository(detected string) (string, error) {
+	if detected != "" {
+		return promptWithDefault("Repository", detected)
+	}
+	return promptNonEmptyString("Repository")
+}
+
+// promptGeneroConstraint prompts for the optional Genero version constraint,
+// showing the detected runtime version for reference. Three outcomes:
+//   - empty (Enter)      → omit the genero field (compatible with any version)
+//   - "current"          → a caret range on the detected major (e.g. ^5.0.0)
+//   - any other input    → used verbatim, validated as a semver constraint
+//
+// "current" is offered only when a Genero version could be detected.
+func promptGeneroConstraint() (string, error) {
+	detected, derr := genero.Detect()
+	var label string
+	if derr == nil {
+		label = fmt.Sprintf(
+			"Genero constraint (detected %s; Enter to skip, 'current' for ^%d.0.0)",
+			detected.String(), detected.Semver().Major,
+		)
+	} else {
+		label = "Genero constraint (none detected; Enter to skip, or type e.g. ^5.0.0)"
+	}
+	for {
+		raw, err := promptWithDefault(label, "")
+		if err != nil {
+			return "", err
+		}
+		ans := strings.TrimSpace(raw)
+		switch {
+		case ans == "":
+			return "", nil
+		case strings.EqualFold(ans, "current"):
+			if derr != nil {
+				fmt.Println("error: no Genero version detected — type an explicit constraint or press Enter to skip")
+				continue
+			}
+			return fmt.Sprintf("^%d.0.0", detected.Semver().Major), nil
+		default:
+			if _, err := semver.ParseConstraint(ans); err != nil {
+				fmt.Printf("error: %q is not a valid version constraint (e.g. ^5.0.0, >=5.0.0)\n", ans)
+				continue
+			}
+			return ans, nil
+		}
+	}
+}
+
+// parseInitFlags extracts the optional --template/-t value and the --yes/-y
+// flag from `init` args. tmpl is "" when no template was requested; yes is true
+// when the user asked to skip prompts and accept defaults.
+func parseInitFlags(args []string) (tmpl string, yes bool, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--template" || a == "-t":
 			if i+1 >= len(args) {
-				return "", fmt.Errorf("%s requires a template name\nAvailable templates:\n%s", a, templateList())
+				return "", false, fmt.Errorf("%s requires a template name\nAvailable templates:\n%s", a, templateList())
 			}
 			i++
 			tmpl = args[i]
 		case strings.HasPrefix(a, "--template="):
 			tmpl = strings.TrimPrefix(a, "--template=")
+		case a == "--yes" || a == "-y":
+			yes = true
 		default:
-			return "", fmt.Errorf("unexpected argument %q\nUsage: fglpkg init [--template <name>]", a)
+			return "", false, fmt.Errorf("unexpected argument %q\nUsage: fglpkg init [--template <name>] [--yes]", a)
 		}
 	}
-	return tmpl, nil
+	return tmpl, yes, nil
 }
 
 // ─── install ──────────────────────────────────────────────────────────────────
@@ -455,7 +655,13 @@ func cmdInstall(args []string) error {
 			info, err = registry.Resolve(name, version, generoMajor)
 		}
 		if err != nil {
-			return fmt.Errorf("failed to resolve %s@%s: %w", name, version, privateHint(err, name))
+			// Prefer the explicit --registry target, else the manifest pin, so
+			// the not-found hint points at the credentials that actually matter.
+			hintReg := flags.registry
+			if hintReg == "" {
+				hintReg = pinnedRegistry(m, name)
+			}
+			return fmt.Errorf("failed to resolve %s@%s: %w", name, version, privateHint(err, name, hintReg))
 		}
 		// Older registry server versions omit `name` from the version-info
 		// response; fall back to the user-supplied name so we never write an
@@ -583,7 +789,18 @@ func resetLocalInstall(projectDir string, inst *installer.Installer) error {
 // parseFlags extracts --local/-l, --global/-g, and --force/-f flags from
 // args, returning the remaining args and the flag values. Commands that
 // do not use --force may simply ignore the returned value.
-func parseFlags(args []string) (remaining []string, local, global, force bool) {
+// parseFlags parses the shared --local/--global/--force flags and returns the
+// non-flag positional args. A token that looks like a flag (leading "-") but is
+// neither a shared flag nor one of extraAllowed is rejected as an unknown flag,
+// so e.g. `remove --registry x` errors instead of silently deleting a package
+// named "x". Callers with their own flags (e.g. env's --gst/--gwa) pass them in
+// extraAllowed; those tokens are recognized here and ignored (the caller reads
+// them separately).
+func parseFlags(args []string, extraAllowed ...string) (remaining []string, local, global, force bool, err error) {
+	allowed := make(map[string]bool, len(extraAllowed))
+	for _, e := range extraAllowed {
+		allowed[e] = true
+	}
 	for _, a := range args {
 		switch a {
 		case "--local", "-l":
@@ -593,6 +810,12 @@ func parseFlags(args []string) (remaining []string, local, global, force bool) {
 		case "--force", "-f":
 			force = true
 		default:
+			if allowed[a] {
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				return nil, false, false, false, fmt.Errorf("unknown flag %q", a)
+			}
 			remaining = append(remaining, a)
 		}
 	}
@@ -669,7 +892,10 @@ func parseInstallFlags(args []string) (installFlags, error) {
 // ─── remove ───────────────────────────────────────────────────────────────────
 
 func cmdRemove(args []string) error {
-	pkgArgs, forceLocal, forceGlobal, _ := parseFlags(args)
+	pkgArgs, forceLocal, forceGlobal, _, err := parseFlags(args)
+	if err != nil {
+		return err
+	}
 	if len(pkgArgs) == 0 {
 		return fmt.Errorf("usage: fglpkg remove <package>")
 	}
@@ -762,7 +988,10 @@ func cmdUpdate(args []string) error {
 // ─── list ─────────────────────────────────────────────────────────────────────
 
 func cmdList(args []string) error {
-	_, forceLocal, forceGlobal, _ := parseFlags(args)
+	_, forceLocal, forceGlobal, _, err := parseFlags(args)
+	if err != nil {
+		return err
+	}
 	home, _, err := resolveHome(forceLocal, forceGlobal)
 	if err != nil {
 		return err
@@ -785,7 +1014,10 @@ func cmdList(args []string) error {
 // ─── env ──────────────────────────────────────────────────────────────────────
 
 func cmdEnv(args []string) error {
-	_, forceLocal, forceGlobal, _ := parseFlags(args)
+	_, forceLocal, forceGlobal, _, err := parseFlags(args, "--gst", "--gwa")
+	if err != nil {
+		return err
+	}
 	gst := false
 	gwa := false
 	for _, a := range args {
@@ -828,6 +1060,10 @@ func cmdEnv(args []string) error {
 	switch {
 	case gst:
 		exports, err = g.GenerateGST()
+	case forceGlobal:
+		// Explicit --global emits the global scope only, never merging in the
+		// current project's local .fglpkg/ packages (GIS-290).
+		exports, err = g.GenerateGlobal()
 	case useLocal:
 		exports, err = g.GenerateLocal()
 	default:
@@ -909,34 +1145,18 @@ func cmdSearch(args []string) error {
 	} else {
 		fmt.Printf("Results for %q%s:\n", term, searchVersionSuffix(target))
 	}
-	// The GENERO + verdict columns are always shown. The STATUS column only
-	// appears when at least one match is deprecated; otherwise the common
-	// all-live listing keeps its narrower layout with no blank column.
-	showStatus := false
+	rows := make([]searchRow, 0, len(results))
 	for _, r := range results {
-		if r.Deprecated {
-			showStatus = true
-			break
-		}
+		rows = append(rows, searchRow{
+			name:        r.Name,
+			version:     r.LatestVersion,
+			constraint:  r.GeneroConstraint,
+			description: r.Description,
+			deprecated:  r.Deprecated,
+			movedTo:     r.MovedTo,
+		})
 	}
-	if showStatus {
-		fmt.Printf("  %-30s %-12s %-12s %s  %-24s %s\n", "NAME", "VERSION", "GENERO", "?", "STATUS", "DESCRIPTION")
-		fmt.Printf("  %-30s %-12s %-12s %s  %-24s %s\n", "----", "-------", "------", "-", "------", "-----------")
-		for _, r := range results {
-			fmt.Printf("  %-30s %-12s %-12s %s  %-24s %s\n",
-				r.Name, r.LatestVersion, displayConstraint(r.GeneroConstraint),
-				gradeCompat(target, r.GeneroConstraint),
-				searchDeprecatedStatus(r.Deprecated, r.MovedTo), r.Description)
-		}
-	} else {
-		fmt.Printf("  %-30s %-12s %-12s %s  %s\n", "NAME", "VERSION", "GENERO", "?", "DESCRIPTION")
-		fmt.Printf("  %-30s %-12s %-12s %s  %s\n", "----", "-------", "------", "-", "-----------")
-		for _, r := range results {
-			fmt.Printf("  %-30s %-12s %-12s %s  %s\n",
-				r.Name, r.LatestVersion, displayConstraint(r.GeneroConstraint),
-				gradeCompat(target, r.GeneroConstraint), r.Description)
-		}
-	}
+	printSearchTable(rows, target, false)
 	return nil
 }
 
@@ -996,13 +1216,91 @@ func displayConstraint(constraint string) string {
 	return constraint
 }
 
+// searchRow is one line of the annotated search table. source is empty in
+// single-registry mode; movedTo is the successor slug when a deprecation is a
+// relocation.
+type searchRow struct {
+	name        string
+	version     string
+	constraint  string
+	description string
+	deprecated  bool
+	movedTo     string
+	source      string
+}
+
+// searchRowFormat builds the Printf format string for one table line. Columns
+// are NAME VERSION GENERO verdict [STATUS] [SOURCE] DESCRIPTION; the two-space
+// gap after the verdict keeps its single-char column visually distinct. The
+// GENERO width is passed in so a long constraint range (e.g. ">=3.20.00
+// <5.00.00") doesn't spill into the verdict column.
+func searchRowFormat(generoWidth int, showStatus, showSource bool) string {
+	cols := make([]string, 0, 3)
+	if showStatus {
+		cols = append(cols, "%-24s")
+	}
+	if showSource {
+		cols = append(cols, "%-24s")
+	}
+	cols = append(cols, "%s")
+	return fmt.Sprintf("  %%-28s %%-12s %%-%ds %%s  ", generoWidth) + strings.Join(cols, " ") + "\n"
+}
+
+// printSearchTable renders the annotated results table shared by the
+// single-registry and multi-provider search paths. The GENERO and verdict
+// columns grade each row against its own constraint (see gradeCompat); rows
+// whose provider supplies no constraint render "-"/"?". showSource adds the
+// SOURCE column (multi-provider mode); the STATUS column appears only when at
+// least one row is deprecated, so the common all-live listing stays narrow.
+func printSearchTable(rows []searchRow, target *genero.Version, showSource bool) {
+	showStatus := false
+	generoWidth := 12 // floor: keeps short constraint lists looking as before
+	for _, r := range rows {
+		if r.deprecated {
+			showStatus = true
+		}
+		if w := len(displayConstraint(r.constraint)); w > generoWidth {
+			generoWidth = w
+		}
+	}
+	format := searchRowFormat(generoWidth, showStatus, showSource)
+
+	header := []any{"NAME", "VERSION", "GENERO", "?"}
+	divider := []any{"----", "-------", "------", "-"}
+	if showStatus {
+		header = append(header, "STATUS")
+		divider = append(divider, "------")
+	}
+	if showSource {
+		header = append(header, "SOURCE")
+		divider = append(divider, "------")
+	}
+	header = append(header, "DESCRIPTION")
+	divider = append(divider, "-----------")
+	fmt.Printf(format, header...)
+	fmt.Printf(format, divider...)
+
+	for _, r := range rows {
+		vals := []any{r.name, r.version, displayConstraint(r.constraint), gradeCompat(target, r.constraint)}
+		if showStatus {
+			vals = append(vals, searchDeprecatedStatus(r.deprecated, r.movedTo))
+		}
+		if showSource {
+			vals = append(vals, r.source)
+		}
+		vals = append(vals, r.description)
+		fmt.Printf(format, vals...)
+	}
+}
+
 // searchAcrossProviders fans out a search to every configured provider, tags
 // each result with its source repository, and prints a source-tagged table.
 //
-// Genero compatibility grading is scoped out of this path: the provider
-// abstraction does not carry a per-package Genero constraint, so every row
-// renders "-"/"?" (unknown). The columns are still shown to keep the output
-// shape consistent with single-registry search.
+// Each row is graded against its own Genero constraint: the Genero provider
+// supplies one via registry.Search, while Artifactory leaves it empty until
+// FetchInfo, so those rows render "-"/"?" (unknown). On a name collision the
+// constraint (like the version/description) comes from the highest-priority
+// source. The columns match the single-registry search layout.
 func searchAcrossProviders(rs *provider.RepositorySet, term string, all bool, target *genero.Version) error {
 	// Gather in provider priority order so the first-seen version/description
 	// for a colliding name comes from the highest-priority repository.
@@ -1010,6 +1308,7 @@ func searchAcrossProviders(rs *provider.RepositorySet, term string, all bool, ta
 		name        string
 		version     string
 		description string
+		constraint  string
 		deprecated  bool     // package-level deprecation, from the highest-priority source
 		movedTo     string   // successor slug when the deprecation is a relocation
 		sources     []string // every repo the name appears in, priority order
@@ -1033,6 +1332,7 @@ func searchAcrossProviders(rs *provider.RepositorySet, term string, all bool, ta
 				name:        r.Name,
 				version:     r.LatestVersion,
 				description: r.Description,
+				constraint:  r.GeneroConstraint,
 				deprecated:  r.Deprecated,
 				movedTo:     r.MovedTo,
 				sources:     []string{p.Name()},
@@ -1053,40 +1353,28 @@ func searchAcrossProviders(rs *provider.RepositorySet, term string, all bool, ta
 	} else {
 		fmt.Printf("Results for %q%s:\n", term, searchVersionSuffix(target))
 	}
-	// The GENERO + verdict columns are always shown (grading is scoped out of
-	// the multi-provider path, so they render "-"/"?"); the STATUS column only
-	// appears when at least one match is deprecated.
-	showStatus := false
-	for _, name := range order {
-		if byName[name].deprecated {
-			showStatus = true
-			break
-		}
-	}
-	if showStatus {
-		fmt.Printf("  %-28s %-12s %-12s %s  %-24s %-24s %s\n", "NAME", "VERSION", "GENERO", "?", "STATUS", "SOURCE", "DESCRIPTION")
-		fmt.Printf("  %-28s %-12s %-12s %s  %-24s %-24s %s\n", "----", "-------", "------", "-", "------", "------", "-----------")
-	} else {
-		fmt.Printf("  %-28s %-12s %-12s %s  %-24s %s\n", "NAME", "VERSION", "GENERO", "?", "SOURCE", "DESCRIPTION")
-		fmt.Printf("  %-28s %-12s %-12s %s  %-24s %s\n", "----", "-------", "------", "-", "------", "-----------")
-	}
+	// The GENERO + verdict columns grade each result against its own constraint
+	// (the Genero provider supplies one; Artifactory leaves it empty until
+	// FetchInfo, so those rows render "-"/"?"). The STATUS column only appears
+	// when at least one match is deprecated.
 	collisions := 0
+	rows := make([]searchRow, 0, len(order))
 	for _, name := range order {
 		m := byName[name]
-		source := strings.Join(m.sources, ", ")
 		if len(m.sources) > 1 {
 			collisions++
 		}
-		// Constraint is unavailable through the provider layer → always "-"/"?".
-		if showStatus {
-			fmt.Printf("  %-28s %-12s %-12s %s  %-24s %-24s %s\n",
-				m.name, m.version, displayConstraint(""), gradeCompat(target, ""),
-				searchDeprecatedStatus(m.deprecated, m.movedTo), source, m.description)
-		} else {
-			fmt.Printf("  %-28s %-12s %-12s %s  %-24s %s\n",
-				m.name, m.version, displayConstraint(""), gradeCompat(target, ""), source, m.description)
-		}
+		rows = append(rows, searchRow{
+			name:        m.name,
+			version:     m.version,
+			constraint:  m.constraint,
+			description: m.description,
+			deprecated:  m.deprecated,
+			movedTo:     m.movedTo,
+			source:      strings.Join(m.sources, ", "),
+		})
 	}
+	printSearchTable(rows, target, true)
 	if collisions > 0 {
 		fmt.Printf("\nnote: %d package name(s) are available from more than one repository (shown with all sources).\n"+
 			"  Pin the source in fglpkg.json to install a colliding name.\n", collisions)
@@ -1190,15 +1478,9 @@ var binaryToSourceExt = map[string]string{
 // mistake. Binaries come from the package zip (so nested paths are covered);
 // their sources are located anywhere in the project via a one-pass index, so
 // split src/ vs build/ layouts are handled, not just compile-in-place.
-func checkForRecompile(m *manifest.Manifest) {
-	zipData, _, err := buildPackageZip(m)
-	if err != nil {
-		return
-	}
-	entries, err := listZipEntries(zipData)
-	if err != nil {
-		return
-	}
+func checkForRecompile(built *builtPackage) {
+	// Reuse the package staged during enforceLint rather than rebuilding.
+	entries := built.entries
 
 	ignore, err := loadIgnore(".")
 	if err != nil {
@@ -1466,6 +1748,10 @@ func cmdPublish(args []string) error {
 	if err := m.ValidateForPublish(); err != nil {
 		return err
 	}
+	built, err := enforceLint(m, ".")
+	if err != nil {
+		return err
+	}
 	// Detect Genero before the publish check so the latter can reject only
 	// when the SAME variant (not just the same version string) is already
 	// published. Allows adding new Genero major variants to an existing
@@ -1488,11 +1774,23 @@ func cmdPublish(args []string) error {
 	// Publishing to a secondary (Artifactory) repository takes a distinct,
 	// direct-PUT path — no GI variant pre-check, no submit/approval step.
 	if pf.registry != "" && pf.registry != config.GIName {
+		// Same recompile staleness guard as the GI path below — it is about the
+		// local build, not the target, so it applies identically here. Reuse the
+		// package already staged by enforceLint above (checkForRecompile now
+		// inspects the built entries rather than rebuilding the zip).
+		if !ci {
+			checkForRecompile(built)
+		}
+		// Note: the GI path's `--ci` → FGLPKG_TOKEN requirement intentionally does
+		// NOT apply here. Artifactory auth is per-registry (apikey/bearer/basic,
+		// resolved by credentials.AuthHeaders inside publishToArtifactory), so
+		// there is no single env-token analog to enforce; missing credentials are
+		// already rejected there.
 		projectDir, _ := os.Getwd()
 		if err := runHook(m, manifest.HookPrePublish, projectDir); err != nil {
 			return err
 		}
-		if err := publishToArtifactory(home, m, generoMajor, pf); err != nil {
+		if err := publishToArtifactory(home, m, generoMajor, pf, built); err != nil {
 			return fmt.Errorf("publish failed: %w", err)
 		}
 		return runHook(m, manifest.HookPostPublish, projectDir)
@@ -1526,7 +1824,7 @@ func cmdPublish(args []string) error {
 		fmt.Printf("DRY RUN — no network calls will be made\n\n")
 	}
 	if !ci {
-		checkForRecompile(m)
+		checkForRecompile(built)
 	}
 	variant := artifactVariant(m, generoMajor)
 	fmt.Printf("Publishing %s@%s (%s) to %s...\n", m.Name, m.Version, variantDescription(variant), registryURL)
@@ -1534,7 +1832,7 @@ func cmdPublish(args []string) error {
 	if err := runHook(m, manifest.HookPrePublish, projectDir); err != nil {
 		return err
 	}
-	if err := publishPackage(m, registryURL, generoMajor, dryRun, visibilityOverride, changelogText); err != nil {
+	if err := publishPackage(m, registryURL, generoMajor, dryRun, visibilityOverride, changelogText, built); err != nil {
 		return fmt.Errorf("publish failed: %w", err)
 	}
 	if dryRun {
@@ -1552,7 +1850,7 @@ func cmdPublish(args []string) error {
 
 // publishToArtifactory deploys the built package + sidecar manifest to a
 // configured Artifactory generic repository via direct PUTs (spec §10).
-func publishToArtifactory(home string, m *manifest.Manifest, generoMajor string, pf publishFlags) error {
+func publishToArtifactory(home string, m *manifest.Manifest, generoMajor string, pf publishFlags, built *builtPackage) error {
 	reg, err := resolveRegistry(home, pf.registry)
 	if err != nil {
 		return err
@@ -1574,10 +1872,8 @@ func publishToArtifactory(home string, m *manifest.Manifest, generoMajor string,
 	}
 	p := provider.NewArtifactoryProvider(reg, nil, headersApplier(headers))
 
-	zipData, checksum, err := buildPackageZip(m)
-	if err != nil {
-		return fmt.Errorf("cannot build package zip: %w", err)
-	}
+	// Reuse the package staged during enforceLint rather than rebuilding.
+	zipData, checksum := built.zip, built.checksum
 	sidecar, err := json.MarshalIndent(m.PublishCopy(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("cannot serialize sidecar manifest: %w", err)
@@ -1628,12 +1924,9 @@ func publishToArtifactory(home string, m *manifest.Manifest, generoMajor string,
 //     streams the zip body. Server computes size + sha256 and stores in R2.
 //  5. POST /registry/packages/:slug/versions/:version/submit — marks the
 //     version pending so an admin reviews and approves.
-func publishPackage(m *manifest.Manifest, registryURL, generoMajor string, dryRun bool, visibilityOverride, changelogText string) error {
-	// 1. Build the zip.
-	zipData, checksum, err := buildPackageZip(m)
-	if err != nil {
-		return fmt.Errorf("cannot build package zip: %w", err)
-	}
+func publishPackage(m *manifest.Manifest, registryURL, generoMajor string, dryRun bool, visibilityOverride, changelogText string, built *builtPackage) error {
+	// 1. Reuse the package staged during enforceLint rather than rebuilding.
+	zipData, checksum := built.zip, built.checksum
 	fmt.Printf("  Package zip: %d bytes (SHA256: %s)\n", len(zipData), checksum)
 
 	variant := artifactVariant(m, generoMajor)
@@ -2472,6 +2765,10 @@ func cmdLogin(args []string) error {
 		if !strings.HasPrefix(pat, "gpr_") {
 			fmt.Fprintln(os.Stderr, "  Warning: PAT does not start with 'gpr_' — storing anyway.")
 		}
+		// An explicit --token login switches this registry to PAT auth. Drop any
+		// existing OAuth token so it doesn't keep winning over the new PAT at
+		// resolution time (ActiveBearer prefers OAuth ahead of the PAT).
+		creds.ClearOAuth(registryURL)
 		creds.Set(registryURL, pat, "")
 		if err := creds.Save(home); err != nil {
 			return err
@@ -3127,6 +3424,10 @@ func cmdWorkspaceList() error {
 		return err
 	}
 	fmt.Printf("Workspace: %s\n", wsRoot)
+	if len(ws.Members) == 0 {
+		fmt.Println("  (no members yet — add one with 'fglpkg workspace add <path>')")
+		return nil
+	}
 	for _, m := range ws.Members {
 		fmt.Printf("  %-30s v%s\n", m.Manifest.Name, m.Manifest.Version)
 	}
@@ -3864,24 +4165,32 @@ func matchGlob(pattern, p string) bool {
 }
 
 // promptWithDefault prints a prompt and reads a full line from stdin,
-// supporting spaces in the input. Returns def if the user presses enter
-// without typing anything.
-func promptWithDefault(label, def string) string {
+// supporting spaces in the input. A bare enter (empty line) returns def.
+//
+// When input ends with no value on the line (EOF: Ctrl-D at a terminal, or a
+// redirected/closed stdin), it returns (def, errPromptEOF) so callers that
+// re-prompt on invalid input stop instead of looping forever. A final line
+// without a trailing newline is still returned as input.
+func promptWithDefault(label, def string) (string, error) {
 	if def != "" {
 		fmt.Printf("%s (%s): ", label, def)
 	} else {
 		fmt.Printf("%s: ", label)
 	}
-	val, err := reader.ReadString('\n')
-	if err != nil && len(val) == 0 {
-		return def
-	}
+	line, err := reader.ReadString('\n')
 	// Trim CR and LF to handle both Unix (\n) and Windows (\r\n) line endings.
-	val = strings.TrimRight(val, "\r\n")
-	if val == "" {
-		return def
+	line = strings.TrimRight(line, "\r\n")
+	if line != "" {
+		// Got input, even if EOF immediately followed an unterminated final line.
+		return line, nil
 	}
-	return val
+	if err != nil {
+		// No value and the stream ended/failed: signal EOF so required prompts
+		// abort rather than re-read an empty line indefinitely.
+		return def, errPromptEOF
+	}
+	// Bare enter accepts the default.
+	return def, nil
 }
 
 // promptPackageSlug prompts for the package name and re-prompts until the entry
@@ -3891,7 +4200,7 @@ func promptWithDefault(label, def string) string {
 // The current directory name is offered as the default, but only when it
 // normalizes to a valid slug. The name is kept verbatim as the display name;
 // its canonical slug is echoed when the two differ.
-func promptPackageSlug() string {
+func promptPackageSlug() (string, error) {
 	const slugPrompt = "Package name"
 
 	defaultName := filepathBase()
@@ -3899,15 +4208,20 @@ func promptPackageSlug() string {
 		defaultName = ""
 	}
 
-	name := promptWithDefault(slugPrompt, defaultName)
+	name, err := promptWithDefault(slugPrompt, defaultName)
+	if err != nil {
+		return "", err
+	}
 	for !isValidPackageSlug(slugutil.Canonical(name)) {
 		fmt.Printf("error: %q does not normalize to a valid package slug — after lowercasing and collapsing '.'/'_'/'-' it must be 2-64 chars of letters, digits, and hyphens\n", name)
-		name = promptWithDefault(slugPrompt, defaultName)
+		if name, err = promptWithDefault(slugPrompt, defaultName); err != nil {
+			return "", err
+		}
 	}
 	if s := slugutil.Canonical(name); s != name {
 		fmt.Printf("  → will publish under slug %q\n", s)
 	}
-	return name
+	return name, nil
 }
 
 // promptPackageVersion prompts for the initial version and re-prompts until
@@ -3915,16 +4229,21 @@ func promptPackageSlug() string {
 // defaulting to 0.1.0. Validating here keeps a published package's version in
 // the ordered, comparable form the resolver and `outdated` rely on, rather
 // than letting an arbitrary string through to the registry.
-func promptPackageVersion() string {
+func promptPackageVersion() (string, error) {
 	const versionPrompt = "Version"
 	const defaultVersion = "0.1.0"
 
-	version := promptWithDefault(versionPrompt, defaultVersion)
+	version, err := promptWithDefault(versionPrompt, defaultVersion)
+	if err != nil {
+		return "", err
+	}
 	for !semver.ValidateVersion(version) {
 		fmt.Printf("error: Invalid version \"%s\" - must be MAJOR.MINOR.PATCH, e.g. 1.0.0 or 2.1.0-rc.1\n", version)
-		version = promptWithDefault(versionPrompt, defaultVersion)
+		if version, err = promptWithDefault(versionPrompt, defaultVersion); err != nil {
+			return "", err
+		}
 	}
-	return version
+	return version, nil
 }
 
 // promptNonEmptyString prompts with the given label and re-prompts until the
@@ -3932,12 +4251,17 @@ func promptPackageVersion() string {
 // no sensible default (e.g. description, author). The label is lowercased when
 // echoed back in the error line, so callers should pass it in display case
 // (e.g. "Description" yields "Invalid description - cannot be empty").
-func promptNonEmptyString(prompt string) string {
-	str := promptWithDefault(prompt, "")
+func promptNonEmptyString(prompt string) (string, error) {
+	str, err := promptWithDefault(prompt, "")
+	if err != nil {
+		return "", err
+	}
 	toLower := strings.ToLower(prompt)
 	for str == "" {
 		fmt.Printf("error: Invalid %s - cannot be empty\n", toLower)
-		str = promptWithDefault(prompt, "")
+		if str, err = promptWithDefault(prompt, ""); err != nil {
+			return "", err
+		}
 	}
-	return str
+	return str, nil
 }

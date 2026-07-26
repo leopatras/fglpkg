@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/4js-mikefolcher/fglpkg/internal/genero"
 	"github.com/4js-mikefolcher/fglpkg/internal/manifest"
+	"github.com/4js-mikefolcher/fglpkg/internal/semver"
 )
 
 // cmdPack produces the publishable zip without uploading it anywhere, so
@@ -49,6 +51,20 @@ func cmdPack(args []string) error {
 	if err := m.Validate(); err != nil {
 		return fmt.Errorf("manifest is invalid: %w", err)
 	}
+	// pack builds the same artifact publish would upload, so it applies the same
+	// strict version check publish does (ValidateForPublish) — otherwise a bogus
+	// version silently flows into a local zip and only fails later at publish
+	// (GIS-374).
+	if !semver.ValidateVersion(strings.TrimSpace(m.Version)) {
+		return fmt.Errorf(
+			`version %q is not valid semver (expected MAJOR.MINOR.PATCH[-prerelease], e.g. "1.2.3")`,
+			m.Version,
+		)
+	}
+	built, err := enforceLint(m, ".")
+	if err != nil {
+		return err
+	}
 
 	// Pure-WC packages are genero-version-agnostic, so skip the
 	// (potentially expensive) runtime detection in that case. Any BDL
@@ -64,15 +80,9 @@ func cmdPack(args []string) error {
 	}
 	variant := artifactVariant(m, generoMajor)
 
-	zipData, checksum, err := buildPackageZip(m)
-	if err != nil {
-		return fmt.Errorf("cannot build package zip: %w", err)
-	}
-
-	entries, err := listZipEntries(zipData)
-	if err != nil {
-		return fmt.Errorf("cannot read built zip: %w", err)
-	}
+	// Reuse the package built during enforceLint above rather than staging +
+	// zipping a second time.
+	zipData, checksum, entries := built.zip, built.checksum, built.entries
 
 	fmt.Printf("Package:  %s@%s (%s)\n", m.Name, m.Version, variantDescription(variant))
 	fmt.Printf("Size:     %d bytes\n", len(zipData))
