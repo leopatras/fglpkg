@@ -10,6 +10,10 @@ Project-local knowledge base for fglpkg (Go package manager for Genero BDL + its
 - [Upstream Go quirks](memory/upstream-go-quirks.md) — bugs replicated on purpose for byte-parity (pluralY "vulnerabilitie", run vs bdl exit codes); fix both sides together
 - Resolver benchmarks: see `g/BENCHMARKS.md` — Go's buildPlan is accidentally O(N²) (insertion sort over randomized map order), 4GL is linear (insertion-ordered getKeys); fair constant factor ≈ 20× in Go's favor; irrelevant below ~1000 packages
 
+## Windows
+
+- [Windows dev environment setup and Java-support validation](memory/windows-dev-environment.md) — go/gh via winget, PATH-refresh and UAC-consent gotchas, the x64-JVM-must-match-x64-fglrun architecture trap (32-bit SDK builds can't do Java Interface at all), `fglpkg env`'s batch-vs-POSIX output, and confirmation that `samples/consumers/java-deps-consumer` runs end-to-end on native Windows
+
 ## Registry, publishing, and CLI (applies to either implementation)
 
 - [Registry publishing and variant resolution](memory/registry-publishing-and-variants.md) — live test registry usage, `unpublish` documented-but-not-implemented, `pickArtifact`'s exact-match/`default`/`arts[0]`-fallback algorithm (no version-aware fallback exists), the `bin`/`fglpkg run` Windows one-path-per-command limitation, and the `fglwebrun` example package (source-only self-compiling design)
