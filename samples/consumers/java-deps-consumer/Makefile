@@ -13,7 +13,8 @@
 #   make clean     removes the compiled .42m AND everything fglpkg
 #                  install wrote (.fglpkg/, fglpkg.lock)
 
-FGLPKG ?= fglpkg
+#FGLPKG ?= fglpkg
+FGLPKG ?= $(CURDIR)/../../../bin/fglpkg-go
 
 .PHONY: install run clean
 
@@ -21,7 +22,7 @@ install:
 	$(FGLPKG) install
 
 run: install
-	eval "$$($(FGLPKG) env)" && fglcomp -M consumer.4gl && fglrun consumer.42m
+	eval "$$($(FGLPKG) env)" && fglcomp -M consumer.4gl && cd /tmp && fglrun $(CURDIR)/consumer.42m
 echo: 
 	echo "env:$$($(FGLPKG) env)"
 

@@ -13,6 +13,7 @@ IMPORT JAVA com.fasterxml.jackson.databind.JsonNode
 IMPORT JAVA java.io.StringWriter
 IMPORT JAVA com.google.common.collect.ImmutableList
 IMPORT JAVA com.google.common.base.Joiner
+IMPORT os
 
 MAIN
   DEFINE factory JsonFactory
@@ -23,6 +24,19 @@ MAIN
   DEFINE parsed JsonNode
   DEFINE items ImmutableList
   DEFINE joined STRING
+  DISPLAY "pwd:",os.Path.pwd()
+  --switch to a tmpDir to check if CLASSPATH is a stable reference
+  --even if we are not relative to the source/run dir
+  VAR tmpDir=os.Path.makeTempName()
+  IF NOT os.Path.mkdir(tmpDir) THEN
+    DISPLAY "can't mkdir:",tmpDir
+    EXIT PROGRAM 1
+  END IF
+  IF NOT os.Path.chDir(tmpDir) THEN
+    DISPLAY "can't chdir to:",tmpDir
+    EXIT PROGRAM 1
+  END IF
+  DISPLAY "pwd2:",os.Path.pwd()
 
   -- jackson-core: build JSON by hand with a low-level streaming generator
   LET factory = JsonFactory.create()
