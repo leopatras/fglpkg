@@ -75,8 +75,19 @@ UNLICENSED, detected repository) without prompting.
                            divergence is still reported
   --no-verify-signature    Skip Layer 1 registry signature verification for this
                            install (discouraged; overrides signing.enforce)
+  --no-prune               Keep packages, webcomponents, and JARs the dependency
+                           graph no longer requires instead of deleting them
+  --frozen                 Fail if fglpkg.lock disagrees with fglpkg.json instead
+                           of re-resolving. For CI and deployment builds
 
 With no package arguments, installs everything declared in fglpkg.json.
+
+Install converges .fglpkg/ on fglpkg.json: a dependency you delete from the
+manifest by hand is re-resolved out of fglpkg.lock AND deleted from disk, so it
+stops appearing in 'fglpkg list' and stops resolving on FGLLDPATH. Pruning
+applies to local (.fglpkg/) installs only — a global ~/.fglpkg/ is shared
+across projects — and is skipped under --production, which resolves a
+deliberately narrowed graph.
 
 Installed packages are verified against the registry's Ed25519 signature by
 default (mode "warn": a bad or missing signature warns but does not block).
@@ -109,12 +120,20 @@ shared across projects and are left on disk.
 		Long: `FLAGS:
   --local, -l              Force local project directory (.fglpkg/)
   --global, -g             Force global home directory (~/.fglpkg/)
+  --registry <name>        Restrict this re-resolution to the named repository
+  --production, --prod     Skip devDependencies (does not rewrite fglpkg.lock)
   --no-manifest-fallback   Do not install Java dependencies a package's bundled
                            manifest declares but its registry record omits; the
                            divergence is still reported
+  --no-prune               Keep packages, webcomponents, and JARs the dependency
+                           graph no longer requires instead of deleting them
 
 Ignores fglpkg.lock and re-resolves every dependency to the newest version
 allowed by the manifest constraints.
+
+Like install, update then converges .fglpkg/ on the resolved graph: anything it
+no longer requires is deleted from disk. Local (.fglpkg/) installs only — a
+global ~/.fglpkg/ is shared across projects.
 `,
 	},
 	{
@@ -129,16 +148,59 @@ allowed by the manifest constraints.
 	{
 		Name:    "env",
 		Summary: "Print environment variable exports",
-		Usage:   "fglpkg env [--local|--global|--gst|--gwa]",
+		Usage:   "fglpkg env [--local|--global|--gst|--gwa] [--shell sh|powershell|cmd]",
 		Long: `FLAGS:
   --local, -l              Force local project directory (.fglpkg/)
   --global, -g             Force global home directory (~/.fglpkg/)
   --gst                    Output in Genero Studio format (implies --local)
   --gwa                    Emit --webcomponent flags for gwabuildtool, one
                            per installed COMPONENTTYPE
+  --shell <name>           Shell syntax to emit: sh (aliases bash, zsh),
+                           powershell (alias pwsh), or cmd. Defaults to cmd on
+                           Windows and sh elsewhere. Not valid with --gst/--gwa.
 
-Prints shell export lines. Evaluate the output to load them, e.g.
-  eval "$(fglpkg env --global)"
+Prints shell statements that prepend the package paths. Load them with:
+  sh / bash / zsh    eval "$(fglpkg env --global)"
+  PowerShell         fglpkg env --global --shell powershell | Invoke-Expression
+  Command Prompt     fglpkg env --global --shell cmd > setup-env.bat
+                     call setup-env.bat
+
+Use --shell sh under Git Bash or WSL on Windows. Values are quoted only when
+they contain a character the shell would otherwise split on, so paths of
+ordinary characters are emitted exactly as earlier releases emitted them.
+
+Command Prompt cannot represent a path containing a literal '%' or '"'; fglpkg
+warns on stderr and emits the line anyway. Use --shell powershell for those.
+Prefer a .bat file over 'FOR /F ... DO %i': a %VAR% reference read from stdout
+is not re-expanded, so that recipe silently loses the inherited value.
+
+VARIABLES (each emitted only when a package ships matching files):
+  FGLLDPATH                program modules — .42m/.42r/.42x
+  CLASSPATH                Java jars
+  FGLRESOURCEPATH          .42f .42s .4ad .4st .4sm .4tb .4tm .iem
+  FGLDBPATH                .sch .val .att
+  FGLIMAGEPATH             webcomponents + .png .jpg .gif .svg .bmp .ico
+                           .tiff .ttf
+  FGLPROFILE               config files declared by a package's "profile"
+
+Existing values are preserved — fglpkg prepends. Diagnostics (such as two
+packages shipping the same resource basename, where first-on-path wins) are
+written to STDERR so stdout stays safe to eval.
+`,
+	},
+	{
+		Name:    "relink",
+		Summary: "Rebuild the merged FGLLDPATH root from installed packages",
+		Usage:   "fglpkg relink [--local|--global]",
+		Long: `FLAGS:
+  --local, -l              Rebuild the local project root (.fglpkg/merged) only
+  --global, -g             Rebuild the global root (~/.fglpkg/merged) only
+
+Rebuilds the derived, PACKAGE-correct merged FGLLDPATH root(s) from the
+installed per-package stores. install/remove keep this current automatically;
+run relink to recover a merged root that was deleted (it is gitignored) or left
+stale by a manual edit of .fglpkg/packages. Idempotent. With no flag it rebuilds
+the local root (when run inside a project) and the global root.
 `,
 	},
 	{
@@ -146,11 +208,14 @@ Prints shell export lines. Evaluate the output to load them, e.g.
 		Summary:    "Search the registry",
 		ListDetail: " (use --all to list every package)",
 		Args:       "<term>",
-		Usage:      "fglpkg search <term>\nfglpkg search --all",
+		Usage:      "fglpkg search <term> [--registry <name>]\nfglpkg search --all [--registry <name>]",
 		Long: `FLAGS:
   --all                    List every package in the registry (no term)
   --genero <version>       Grade results against this Genero version instead
                            of the detected one (overrides FGLPKG_GENERO_VERSION)
+  --registry <name>        Search only the named repository (results are still
+                           source-tagged). Errors if the name isn't a configured
+                           registry.
 
 Each result is annotated with a compatibility marker against the running Genero
 version (detected, or overridden with --genero / FGLPKG_GENERO_VERSION):
@@ -441,9 +506,13 @@ login".
   add <name> <url>         Add a repository descriptor (defaults to type=artifactory)
   remove <name> (rm)       Remove a configured repository
 
+<url> may be pasted with the Artifactory repo key still on the end
+(https://acme.jfrog.io/artifactory/GeneroBDL): the key is split off the URL and
+--repo-key is then optional.
+
 FLAGS (add):
   --type <t>               genero | artifactory (default artifactory)
-  --repo-key <k>           Artifactory generic-repo key (required for type=artifactory)
+  --repo-key <k>           Artifactory generic-repo key; optional when the URL already carries it
   --auth <scheme>          bearer | basic | apikey | anonymous (default bearer)
   --priority <n>           Lower is tried first; unique. Defaults to max+1 when omitted
   --packages <globs>       Comma-separated name-scope allow-list (e.g. 'acme-*,foo-*')

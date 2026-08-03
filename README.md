@@ -52,10 +52,24 @@ echo 'eval "$(fglpkg env --global)"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-**Windows (cmd.exe)** — create a `setup-env.bat` script or run before building:
+**Windows (PowerShell)** — add to your profile (`$PROFILE`):
+
+```powershell
+fglpkg env --global --shell powershell | Invoke-Expression
+```
+
+**Windows (cmd.exe)** — generate a batch file and `call` it before building:
 
 ```cmd
-FOR /F "tokens=*" %%i IN ('fglpkg env --global') DO %%i
+fglpkg env --global --shell cmd > setup-env.bat
+call setup-env.bat
+```
+
+**Windows (Git Bash / WSL)** — pass `--shell sh`, since the Windows default is
+Command Prompt syntax:
+
+```bash
+eval "$(fglpkg env --global --shell sh)"
 ```
 
 **Genero Studio** — paste the output of `fglpkg env --gst` into your project's environment settings.
@@ -78,10 +92,11 @@ binary; on any verification failure it prints a manual-download link instead. Sc
 latest-stable only — no version pinning, pre-releases, or downgrades. `--yes` skips the
 confirmation prompt (for scripts); `--force` reinstalls even when you are already current.
 
-fglpkg also **passively notices** new releases: at most once every 24h, after a command
-finishes, it prints a one-line "a new version is available" hint to stderr. It never blocks a
-command, changes an exit code, or reports network errors. Turn it off with
-`FGLPKG_NO_UPDATE_CHECK=1`, or in `~/.fglpkg/config.json`:
+fglpkg also **passively notices** new releases: after a command finishes, it prints a one-line
+"a new version is available" hint to stderr for as long as a newer release is known. It checks
+the registry at most once every 24h and remembers the answer, so the hint costs no network time
+and works offline. It never blocks a command, changes an exit code, or reports network errors.
+Turn it off with `FGLPKG_NO_UPDATE_CHECK=1`, or in `~/.fglpkg/config.json`:
 
 ```json
 {
@@ -114,7 +129,7 @@ fglpkg stores everything under `~/.fglpkg` (override with `FGLPKG_HOME`):
 
 ```
 ~/.fglpkg/
-├── packages/          # Installed BDL packages (each in its own subdir)
+├── packages/          # Installed BDL packages (each in its own subdir) — the source of truth
 │   ├── myutils/
 │   │   ├── fglpkg.json
 │   │   ├── strings.42m
@@ -123,11 +138,22 @@ fglpkg stores everything under `~/.fglpkg` (override with `FGLPKG_HOME`):
 │       └── com/fourjs/poiapi/
 │           ├── fglpkg.json
 │           └── PoiApi.42m
+├── merged/            # Derived FGLLDPATH root — modules laid out by PACKAGE namespace
+│   └── com/fourjs/poiapi/PoiApi.42m
 ├── jars/              # Java JARs
 │   ├── gson-2.10.1.jar
 │   └── commons-lang3-3.12.0.jar
-└── credentials.json   # Registry + GitHub auth tokens
+├── config.json        # Per-user machine config: registry declarations (no secrets), preferences
+└── credentials.json   # Registry + GitHub auth tokens (secrets; never committed)
 ```
+
+The `merged/` directory is a **derived cache**, not a source of truth: `fglpkg env` puts it on
+`FGLLDPATH` as a single entry so `IMPORT FGL <namespace>.<module>` resolves to the correct
+namespace path regardless of which package's store dir a module came from. It is built from the
+per-package stores by hard-linking each namespaced `.42m` into place (falling back to a copy when
+hard links are unavailable — a different filesystem, or Windows), so it costs almost no extra disk.
+`install`/`remove` keep it current; delete it freely and rebuild with `fglpkg relink`. It is always
+git-ignored, even if you choose to vendor `.fglpkg/packages/`.
 
 When working inside a project, fglpkg can also install to a local `.fglpkg/` directory:
 
@@ -150,7 +176,7 @@ fglpkg automatically detects whether to use local or global package storage:
 | `fglpkg.json` file | Local (`.fglpkg/`) |
 | Neither | Global (`~/.fglpkg/`) |
 
-Override with `--local` / `-l` or `--global` / `-g` on `install`, `remove`, `update`, `list`, and `env`.
+Override with `--local` / `-l` or `--global` / `-g` on `install`, `remove`, `update`, `list`, `env`, and `relink`.
 
 For shell profiles, always use `--global` so all installed packages are available regardless of directory:
 
@@ -228,10 +254,12 @@ eval "$(fglpkg env --global)"
 | `importRoot` | No | Directory whose *contents* become the archive root (its prefix is stripped) — e.g. ship compiled output from under `lib/` without the `lib/` prefix. Must lie on the same path as `root`. |
 | `files` | No | Glob patterns for files to include in the zip (default `["*.42m", "*.42f", "*.sch"]`). A pattern with no `/` matches basenames at any depth under `root`; a pattern containing `/` is path-scoped relative to `root`. |
 | `include` | No | Extra loose files folded into the archive **root** by basename (e.g. `["dist/app.4st"]` ships as `app.4st`) — for files that live outside `importRoot`. |
+| `profile` | No | Genero configuration **files** this package ships (e.g. `["profiles/app.4gp"]`), relative to `root`. Always packed (even when `files` doesn't match them) and put on the consumer's `FGLPROFILE` ahead of their existing value, so their own settings still win |
 | `bin` | No | Command name to script path mappings (e.g., `{"migrate": "scripts/migrate.sh"}`) |
 | `docs` | No | Glob patterns for documentation files to include (e.g., `["README.md", "docs/**/*.md"]`) |
 | `dependencies.fgl` | No | BDL production package dependencies. Each value is either a version-constraint string (`"^1.0.0"`) or an object pinning the source repository: `{ "version": "^1.0.0", "registry": "acme" }` (see [Secondary Package Repositories](#secondary-package-repositories-jfrog-artifactory)) |
 | `dependencies.java` | No | Java JAR production dependencies (Maven coordinates) |
+| `mavenMirror` | No | Route JAR downloads through an internal Maven mirror (e.g. a JFrog Artifactory Maven repo) instead of Maven Central: `{ "url": "…", "auth": "bearer" }`. A per-dependency `url` still wins. See [Routing JARs through an internal Maven mirror](docs/user-guide.md#routing-jars-through-an-internal-maven-mirror) |
 | `registries` | No | Additional package repositories (e.g. a JFrog Artifactory instance) consulted alongside the built-in GI registry. See [Secondary Package Repositories](#secondary-package-repositories-jfrog-artifactory) |
 | `defaultRegistry` | No | Name of the repository `fglpkg publish` targets when no `--registry` is given (publish-only; does not affect where packages are consumed from) |
 | `devDependencies` | No | Test / tooling deps (fgl + java), skipped with `--production` |
@@ -249,12 +277,17 @@ eval "$(fglpkg env --global)"
 | `FGLPKG_REGISTRY` | GI registry URL — used by `install`, `search`, `audit`, `info`, `outdated`, `whoami`, `login`, `publish`. Default: `https://service.generointelligence.ai` |
 | `FGLPKG_TOKEN` | Bearer token for the **GI** registry. Takes precedence over stored OAuth/PAT credentials, and cannot be cleared by `fglpkg logout` (unset it to fully log out). Does not authenticate secondary repositories |
 | `FGLPKG_PUBLISH_REGISTRY` | Name of the repository `fglpkg publish` targets when no `--registry` is given. Overrides the manifest's `defaultRegistry`. See [Secondary Package Repositories](#secondary-package-repositories-jfrog-artifactory) |
+| `FGLPKG_MAVEN_URL` | Base URL of a Maven mirror for JAR downloads (replaces `https://repo1.maven.org/maven2`). Highest-precedence override of the `mavenMirror` config; a per-dependency `url` still wins |
 | `FGLPKG_GENERO_VERSION` | Override Genero version detection |
 | `FGLPKG_INSTALL_CONCURRENCY` | Cap parallel downloads during install (default 4) |
 | `FGLPKG_SIGNING` | Layer 1 signature enforcement: `require`, `warn`, or `off`. Overrides `signing.enforce` in `config.json` |
 | `FGLPKG_NO_UPDATE_CHECK` | Set to disable the passive "new version available" notice (also configurable via `updateCheck` in `~/.fglpkg/config.json`). Always off for `dev` builds, in CI, and for non-interactive output |
-| `FGLLDPATH` | Auto-managed by `fglpkg env` (prepends, preserves existing value) |
-| `CLASSPATH` | Auto-managed by `fglpkg env` (prepends, preserves existing value) |
+| `FGLLDPATH` | Auto-managed by `fglpkg env` — program modules, via the merged root (prepends, preserves existing value) |
+| `CLASSPATH` | Auto-managed by `fglpkg env` — installed JARs (prepends, preserves existing value) |
+| `FGLRESOURCEPATH` | Auto-managed by `fglpkg env` — directories holding packaged `.42f`/`.42s`/`.4ad`/`.4st`/`.4sm`/`.4tb`/`.4tm`/`.iem` |
+| `FGLDBPATH` | Auto-managed by `fglpkg env` — directories holding packaged `.sch`/`.val`/`.att` |
+| `FGLIMAGEPATH` | Auto-managed by `fglpkg env` — installed webcomponents plus directories holding packaged images and `.ttf` icon fonts |
+| `FGLPROFILE` | Auto-managed by `fglpkg env` — config **files** declared by a package's `profile` (listed first, so your own value still overrides) |
 
 ### Authentication
 
@@ -336,12 +369,17 @@ fglpkg update                            # Re-resolve and update all dependencie
 fglpkg list                              # List installed packages
 fglpkg env                               # Print export statements (auto-detects scope)
 fglpkg env --global                      # Print exports for all global packages
+fglpkg env --shell powershell            # Emit PowerShell syntax (or sh / cmd)
 fglpkg env --gst                         # Print in Genero Studio format
+fglpkg relink                            # Rebuild the merged FGLLDPATH root (recover a
+                                         #   deleted/stale .fglpkg/merged; install/remove
+                                         #   keep it current automatically)
 fglpkg search json                       # Search (annotates ✓/✗/? vs your Genero version)
 fglpkg search --all                      # List every package in the registry
                                          #   a STATUS column appears only when a match is
                                          #   deprecated, e.g. "chart-3d  1.2.3  deprecated -> chart-3d-ng  3D charts"
 fglpkg search json --genero 4.01         # Grade results against a specific Genero version
+fglpkg search json --registry acme       # Search only one configured registry (results stay source-tagged)
 fglpkg audit signatures                  # Verify registry signatures of locked packages
 fglpkg bdl <pkg> <module> [args...]      # Run a BDL program from a package
 fglpkg bdl --list                        # List available BDL programs
@@ -543,6 +581,20 @@ stay in `~/.fglpkg/credentials.json`. The effective set is a cascade, in
 increasing precedence: the built-in GI registry → the machine-wide
 `~/.fglpkg/config.json` → the project's `fglpkg.json`. Entries merge by `name`.
 
+There are three layers, mirroring npm's `.npmrc` / NuGet's `NuGet.config` split
+of *what to fetch* from *how to authenticate*:
+
+| Layer | File | Scope | Committed? |
+|---|---|---|---|
+| Project | `fglpkg.json` `registries` | This repo — team-shared | **Yes**, checked in |
+| Machine | `~/.fglpkg/config.json` | Per-user default for every project | No (per developer) |
+| Secrets | `~/.fglpkg/credentials.json` | Per-user tokens, keyed by URL | **Never** |
+
+Because the registry declarations live in the committed `fglpkg.json`, a clean
+clone needs no registry setup: **clone → `fglpkg login --registry <name>` →
+`fglpkg install`** just works. Each developer supplies only their own credentials;
+nobody re-declares the registries, and no secret is ever committed.
+
 Put it in the project `fglpkg.json` (committed, so teammates inherit the URL on
 clone):
 
@@ -600,12 +652,13 @@ Inspect the effective set and login status:
 
 ```bash
 fglpkg registry list
-# NAME   TYPE         PRIO  AUTH    LOGIN  URL
-# gi     genero       1     bearer  env    https://service.generointelligence.ai
-# acme   artifactory  2     bearer  yes    https://artifactory.acme.example/artifactory
+# NAME   TYPE         PRIO  AUTH    LOGIN  SOURCE   URL
+# gi     genero       1     bearer  env    builtin  https://service.generointelligence.ai
+# acme   artifactory  2     bearer  yes    project  https://artifactory.acme.example/artifactory
 ```
 
 `LOGIN` values: `yes` (credentials stored), `env` (GI authenticated by `FGLPKG_TOKEN`), `no` (none), `anon` (no auth needed).
+`SOURCE` values: `builtin` (the always-present GI entry), `global` (from `~/.fglpkg/config.json`), `project` (from the committed `fglpkg.json`) — so you can see at a glance which registries a clone inherited from the repo.
 
 ### Authentication
 

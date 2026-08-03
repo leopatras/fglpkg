@@ -55,16 +55,24 @@ The open decisions previously flagged below are now resolved (Mike Folcher; Leo'
 folded in). The rest of the document should be read in light of these:
 
 1. **Namespace determination — recorded at publish, classified per module.** `fglpkg pack`/`publish`
-   derives each package's `PACKAGE` namespace set by parsing the `PACKAGE` declaration from the
-   shipped source modules, and records it (dots→slashes, e.g. `com/fourjs/db`) so the consumer knows
-   the namespaces **without** re-reading source or guessing from directory shape. Classification is
-   **per module, not per package**: a module declaring `PACKAGE x.y.z` is a namespaced library module
-   (materialized into the merged root); a module with **no** `PACKAGE` — a `MAIN` program, test, or
-   example (the manifest `programs` set) — is out-of-namespace and is **never merged** (it stays in
-   the per-package store, runnable via `run`/`bdl`, which read the store directly, not `FGLLDPATH`).
-   A single package may contain both (see the PackageB example under "Worked example"). Because
-   materialization is driven by the recorded namespace **path** rather than the store-dir name, the
-   GIS-358 `name == PACKAGE root` case resolves correctly with no special-casing.
+   derives each package's namespace set from the **shipped modules' archive-path directories** (a
+   compiled module at `com/fourjs/poiapi/PoiApi.42m` → namespace `com.fourjs.poiapi`), and records it
+   (`generoPackages`) so the consumer knows the namespaces **without** re-reading source or guessing
+   from the store shape. The directory *is* the ground truth: fglcomp already requires a compiled
+   module's directory to match its `PACKAGE`, and both Genero's resolver and the consumer's materialize
+   step key off the directory — so this is more robust than parsing the `PACKAGE` token, which fails for
+   the common layout where sources live under `lib/`/`src/` and are compiled into a namespace tree
+   (the `.4gl` does not sit beside the shipped `.42m`). *(Original decision text: "by parsing the
+   `PACKAGE` declaration from the shipped source modules" — revised to layout-inference after the poiapi
+   test surfaced that source is often not adjacent; the adjacent `.4gl`, when present, is still used to
+   exclude a no-`PACKAGE` module sitting in a subdirectory.)* Classification is **per module, not per
+   package**: a module in a namespace directory is a namespaced library module (materialized into the
+   merged root); a `MAIN` program, test, or example (the manifest `programs` set) and a flat-root module
+   are out-of-namespace and **never merged** (they stay in the per-package store, runnable via
+   `run`/`bdl`, which read the store directly, not `FGLLDPATH`). A single package may contain both (see
+   the PackageB example under "Worked example"). Because materialization is driven by the recorded
+   namespace **path** rather than the store-dir name, the GIS-358 `name == PACKAGE root` case resolves
+   correctly with no special-casing.
 2. **Automatic.** Materialization is default-on and transparent — no opt-in flag. The per-package
    store is untouched, so the change stays non-breaking and reversible (delete `.fglpkg/merged/`).
 3. **One package per namespace (strict).** Within a scope, two distinct packages that declare the
@@ -339,8 +347,18 @@ flat, non-`PACKAGE` case (module directly under the package dir) keeps its own p
 *(Resolved and moved to Decisions: delete-the-slug-layer alternative → keep store + materialize;
 clash granularity → strict one-per-namespace; automatic vs opt-in → automatic.)*
 
-- **Non-`.42m` artifact types** (`.42f`, `.sch`, C extensions): confirm each type's runtime search
-  path and whether `env` should point it at the merged root.
+- ~~**Non-`.42m` artifact types** (`.42f`, `.sch`, C extensions): confirm each type's runtime search
+  path and whether `env` should point it at the merged root.~~ **Resolved (issue #47).** Not via the
+  merged root: `FGLRESOURCEPATH` / `FGLDBPATH` / `FGLIMAGEPATH` are **basename-addressed,
+  non-recursive directory searches**, so there is no namespace path to remap and a synthetic tree buys
+  nothing. `env` instead emits the **real leaf directories** that hold the files, inside each
+  package's own store dir — which is why a materialized package's store dir stays load-bearing for
+  resources after leaving `FGLLDPATH`. `FGLPROFILE` is not a search path at all (an ordered list of
+  files, last-wins) and is driven by an explicit `profile` manifest field. Because basenames cannot be
+  disambiguated, GIS-359-style shadowing is unavoidable here and is instead made loud: a deterministic
+  order (local before global, packages lexical, first-on-path wins) plus a stderr warning naming both
+  packages. Materializing resources into a merged root remains open as a *scaling* follow-up if path
+  lengths become a problem (Windows caps the environment block at ~32 KB).
 - **Merged-root scoping** beyond local/global (e.g. workspace members).
 - **Meta-packages** (`com.fourjs` parent with installable children) — Leo's larger idea; a registry +
   manifest modeling change, tracked separately.
