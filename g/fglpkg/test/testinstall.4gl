@@ -3,6 +3,7 @@ OPTIONS SHORT CIRCUIT
 IMPORT os
 IMPORT FGL testutils
 IMPORT FGL fglpkg.fglpkgutils
+IMPORT FGL fglpkg.classpath
 IMPORT FGL fglpkg.installer
 IMPORT FGL fglpkg.env
 &include "testassert.inc"
@@ -165,8 +166,11 @@ FUNCTION testEnvLines()
   CALL fglpkgutils.writeStringToFile(
       os.Path.join(home, "jars/README.txt"), "not a jar")
   CALL fglpkgutils.mkdirp(os.Path.join(home, "webcomponents/mychart"))
+  --the anchor is laid down by install (classpath.sync); env only
+  --references it — see classpath.4gl
+  TEQ(classpath.sync(os.Path.join(home, "jars")), NULL)
 
-  VAR lines = env.generateExports(home)
+  VAR lines = env.generateExports(home, "sh")
   TOK(lines.getLength() >= 3)
   --FGLLDPATH first, sorted package dirs, prepend-preserving syntax
   TOK(fglpkgutils.startsWith(lines[1], "export FGLLDPATH="))
@@ -176,9 +180,10 @@ FUNCTION testEnvLines()
   VAR dbIdx = lines[1].getIndexOf("packages/dbtools", 1)
   VAR myIdx = lines[1].getIndexOf("packages/myutils", 1)
   TOK(dbIdx < myIdx)
-  --CLASSPATH lists only .jar files
+  --CLASSPATH carries the single anchor jar, never the individual jars
   TOK(fglpkgutils.startsWith(lines[2], "export CLASSPATH="))
-  TOK(fglpkgutils.contains(lines[2], "gson-2.10.1.jar"))
+  TOK(fglpkgutils.contains(lines[2], ".classpath.jar"))
+  TOK(NOT fglpkgutils.contains(lines[2], "gson-2.10.1.jar"))
   TOK(NOT fglpkgutils.contains(lines[2], "README.txt"))
   --FGLIMAGEPATH points at the parent of webcomponents/ + GAS hint comment
   TOK(fglpkgutils.startsWith(lines[3], "export FGLIMAGEPATH="))
@@ -199,7 +204,7 @@ FUNCTION testEnvLines()
 
   --no webcomponents -> no FGLIMAGEPATH lines
   CALL fglpkgutils.rmrf(os.Path.join(home, "webcomponents"))
-  LET lines = env.generateExports(home)
+  LET lines = env.generateExports(home, "sh")
   TEQ(lines.getLength(), 2)
 
   CALL fglpkgutils.rmrf(home)

@@ -15,6 +15,14 @@ PUBLIC CONSTANT SCOPE_PROD = "prod"
 PUBLIC CONSTANT SCOPE_DEV = "dev"
 PUBLIC CONSTANT SCOPE_OPTIONAL = "optional"
 
+--mirrors of internal/config (config.go); the Go config package is not
+--ported as its own module, so the constants the manifest needs live here
+PUBLIC CONSTANT DEFAULT_MAVEN_BASE = "https://repo1.maven.org/maven2"
+PUBLIC CONSTANT AUTH_BEARER = "bearer"
+PUBLIC CONSTANT AUTH_BASIC = "basic"
+PUBLIC CONSTANT AUTH_APIKEY = "apikey"
+PUBLIC CONSTANT AUTH_ANONYMOUS = "anonymous"
+
 PUBLIC TYPE TJavaDependency RECORD
   groupId STRING,
   artifactId STRING,
@@ -61,8 +69,16 @@ PUBLIC TYPE TManifest RECORD
   bin DICTIONARY OF STRING, --command name -> script path
   docs DYNAMIC ARRAY OF STRING, --glob patterns for doc files
   programs DYNAMIC ARRAY OF STRING, --modules with MAIN blocks
+  profile DYNAMIC ARRAY OF STRING, --FGLPROFILE files shipped (paths, not globs)
   webcomponents DYNAMIC ARRAY OF STRING, --COMPONENTTYPE names
-  hooks DICTIONARY OF THookOps --lifecycle event -> ordered operations
+  generoPackages DYNAMIC ARRAY OF STRING, --Genero PACKAGE namespaces provided
+  hooks DICTIONARY OF THookOps, --lifecycle event -> ordered operations
+  --Maven repository replacing Maven Central for JAR downloads (GIS-365);
+  --Go models absence as a nil pointer — here url IS NULL means absent
+  mavenMirror RECORD
+    url STRING,
+    auth STRING --bearer|basic|apikey|anonymous (default bearer)
+  END RECORD
 END RECORD
 
 #+creates a new manifest with sensible defaults
@@ -301,18 +317,27 @@ END FUNCTION
 
 --─── derived info ───────────────────────────────────────────────────────────
 
-#+Maven Central download URL for a JAR
-FUNCTION mavenURL(dep TJavaDependency) RETURNS STRING
+#+download URL for a JAR: the per-dependency url override wins outright;
+#+otherwise the standard Maven2 layout is built against mirrorBase, with
+#+an empty base falling back to public Maven Central (GIS-365)
+FUNCTION mavenURL(dep TJavaDependency, mirrorBase STRING) RETURNS STRING
   IF dep.url IS NOT NULL THEN
     RETURN dep.url
+  END IF
+  VAR base = mirrorBase
+  WHILE base.getLength() > 0 AND fglpkgutils.endsWith(base, "/")
+    LET base = base.subString(1, base.getLength() - 1)
+  END WHILE
+  IF base.getLength() == 0 THEN
+    LET base = DEFAULT_MAVEN_BASE
   END IF
   VAR groupPath = fglpkgutils.replace(dep.groupId, ".", "/")
   VAR jar = dep.jar
   IF jar IS NULL THEN
     LET jar = SFMT("%1-%2.jar", dep.artifactId, dep.version)
   END IF
-  RETURN SFMT("https://repo1.maven.org/maven2/%1/%2/%3/%4",
-      groupPath, dep.artifactId, dep.version, jar)
+  RETURN SFMT("%1/%2/%3/%4/%5",
+      base, groupPath, dep.artifactId, dep.version, jar)
 END FUNCTION
 
 #+local filename to use when saving this JAR
@@ -394,6 +419,19 @@ FUNCTION validate(m TManifest) RETURNS(BOOLEAN, STRING)
   IF err IS NOT NULL THEN
     RETURN FALSE, err
   END IF
+  --a mavenMirror block must carry a URL and a recognised auth scheme;
+  --Go checks m.MavenMirror != nil — absence here is url and auth both NULL
+  IF m.mavenMirror.url IS NOT NULL OR m.mavenMirror.auth IS NOT NULL THEN
+    IF m.mavenMirror.url IS NULL
+        OR m.mavenMirror.url.trim().getLength() == 0 THEN
+      RETURN FALSE, "mavenMirror requires a non-empty 'url'"
+    END IF
+    IF NOT validMirrorAuth(m.mavenMirror.auth) THEN
+      RETURN FALSE,
+          SFMT('mavenMirror has unknown auth "%1" (expected bearer|basic|apikey|anonymous)',
+              m.mavenMirror.auth)
+    END IF
+  END IF
   VAR cmds = m.bin.getKeys()
   FOR i = 1 TO cmds.getLength()
     VAR cmd = cmds[i]
@@ -413,6 +451,13 @@ FUNCTION validate(m TManifest) RETURNS(BOOLEAN, STRING)
       RETURN FALSE,
           SFMT('bin script path "%1" for command "%2" must be relative',
               scriptPath, cmd)
+    END IF
+  END FOR
+  FOR i = 1 TO m.profile.getLength()
+    --Go indexes profile entries from 0
+    LET err = safeRelPath(SFMT("profile[%1]", i - 1), m.profile[i])
+    IF err IS NOT NULL THEN
+      RETURN FALSE, err
     END IF
   END FOR
   FOR i = 1 TO m.docs.getLength()
@@ -559,23 +604,124 @@ PRIVATE FUNCTION validateHookOp(op THookOp) RETURNS STRING
   RETURN NULL
 END FUNCTION
 
+#+recognised mavenMirror auth schemes; NULL/empty defaults to bearer
+#+downstream (OR-chains over NULL yield NULL, hence the explicit check)
+PRIVATE FUNCTION validMirrorAuth(auth STRING) RETURNS BOOLEAN
+  IF auth IS NULL THEN
+    RETURN TRUE
+  END IF
+  RETURN auth == AUTH_BEARER
+      OR auth == AUTH_BASIC
+      OR auth == AUTH_APIKEY
+      OR auth == AUTH_ANONYMOUS
+END FUNCTION
+
+#+canonical spelling of a manifest-relative path: lexically cleaned and
+#+slash-separated, so "./profiles/app.4gp" == "profiles/app.4gp"
+#+(port of Go's cleanRelPath = filepath.ToSlash(filepath.Clean(p));
+#+backslashes are path separators only on Windows, like Go's filepath)
+FUNCTION cleanRelPath(p STRING) RETURNS STRING
+  VAR s = p
+  IF fglpkgutils.isWin() THEN
+    LET s = fglpkgutils.backslash2slash(s)
+  END IF
+  RETURN cleanSlashPath(s)
+END FUNCTION
+
+#+lexical path cleaning over "/" separators (Go path.Clean): drops "."
+#+and empty segments, resolves ".." against preceding segments, keeps
+#+leading ".." segments of relative paths, returns "." for an empty result
+PRIVATE FUNCTION cleanSlashPath(p STRING) RETURNS STRING
+  DEFINE i INT
+  DEFINE out fglpkgutils.TStringArr
+  IF p.getLength() == 0 THEN
+    RETURN "."
+  END IF
+  VAR rooted = fglpkgutils.startsWith(p, "/")
+  VAR segs = fglpkgutils.splitOnChar(p, "/")
+  FOR i = 1 TO segs.getLength()
+    VAR seg = segs[i]
+    IF seg.getLength() == 0 OR seg == "." THEN
+      CONTINUE FOR
+    END IF
+    IF seg == ".." THEN
+      IF out.getLength() > 0 AND out[out.getLength()] != ".." THEN
+        CALL out.deleteElement(out.getLength())
+      ELSE
+        IF NOT rooted THEN
+          LET out[out.getLength() + 1] = ".."
+        END IF
+      END IF
+      CONTINUE FOR
+    END IF
+    LET out[out.getLength() + 1] = seg
+  END FOR
+  IF out.getLength() == 0 THEN
+    IF rooted THEN
+      RETURN "/"
+    END IF
+    RETURN "."
+  END IF
+  VAR joined = fglpkgutils.joinArr(out, "/")
+  IF rooted THEN
+    RETURN SFMT("/%1", joined)
+  END IF
+  RETURN joined
+END FUNCTION
+
 #+rejects absolute paths and any path escaping its base via ".." segments
 FUNCTION safeRelPath(field STRING, p STRING) RETURNS STRING
-  DEFINE i INT
   IF p.getLength() == 0 THEN
     RETURN SFMT("%1 must not be empty", field)
   END IF
   IF fglpkgutils.isAbsolutePath(p) OR fglpkgutils.startsWith(p, "/") THEN
     RETURN SFMT('%1 "%2" must be relative, not absolute', field, p)
   END IF
-  VAR segs = fglpkgutils.splitOnChar(fglpkgutils.backslash2slash(p), "/")
-  FOR i = 1 TO segs.getLength()
-    IF segs[i] == ".." THEN
-      RETURN SFMT('%1 "%2" must not escape the package root with ..',
-          field, p)
+  VAR cleaned = cleanRelPath(p)
+  IF cleaned == ".." OR fglpkgutils.startsWith(cleaned, "../") THEN
+    RETURN SFMT('%1 "%2" must not escape the package root with ..',
+        field, p)
+  END IF
+  RETURN NULL
+END FUNCTION
+
+--─── lint helpers ───────────────────────────────────────────────────────────
+--The full lint framework (GIS-270: Report type + `fglpkg lint`) is not yet
+--ported; these anchor the delta-added profile duplicate detection with the
+--exact Go warning text so the future lint port emits it verbatim.
+
+#+distinct canonical (cleaned, slash-separated) paths appearing more than
+#+once in values, byte-sorted for a stable message (Go lint.go duplicatePaths)
+FUNCTION duplicatePaths(values fglpkgutils.TStringArr) RETURNS fglpkgutils.TStringArr
+  DEFINE i INT
+  DEFINE seen DICTIONARY OF INT
+  DEFINE dups fglpkgutils.TStringArr
+  FOR i = 1 TO values.getLength()
+    VAR k = cleanRelPath(values[i])
+    IF seen.contains(k) THEN
+      LET seen[k] = seen[k] + 1
+    ELSE
+      LET seen[k] = 1
     END IF
   END FOR
-  RETURN NULL
+  VAR keys = seen.getKeys()
+  FOR i = 1 TO keys.getLength()
+    IF seen[keys[i]] > 1 THEN
+      LET dups[dups.getLength() + 1] = keys[i]
+    END IF
+  END FOR
+  CALL glob.sortBytewise(dups)
+  RETURN dups
+END FUNCTION
+
+#+the exact `profile` warning Go's LintInto emits for duplicated profile
+#+entries (compared by canonical path), or NULL when there are none
+FUNCTION lintProfileDuplicates(m TManifest) RETURNS STRING
+  VAR dups = duplicatePaths(m.profile)
+  IF dups.getLength() == 0 THEN
+    RETURN NULL
+  END IF
+  RETURN SFMT("duplicate profile file(s): %1", fglpkgutils.joinArr(dups, ", "))
 END FUNCTION
 
 --─── strict unknown-field checking ──────────────────────────────────────────
@@ -604,8 +750,11 @@ PRIVATE FUNCTION checkUnknownFields(obj util.JSONObject) RETURNS STRING
   LET allowed["bin"] = TRUE
   LET allowed["docs"] = TRUE
   LET allowed["programs"] = TRUE
+  LET allowed["profile"] = TRUE
   LET allowed["webcomponents"] = TRUE
+  LET allowed["generoPackages"] = TRUE
   LET allowed["hooks"] = TRUE
+  LET allowed["mavenMirror"] = TRUE
   FOR i = 1 TO obj.getLength()
     VAR key = obj.name(i)
     IF NOT allowed.contains(key) THEN
@@ -757,9 +906,17 @@ FUNCTION toJSONString(m TManifest) RETURNS STRING
   END IF
   CALL putArrOpt(obj, "docs", m.docs)
   CALL putArrOpt(obj, "programs", m.programs)
+  CALL putArrOpt(obj, "profile", m.profile)
   CALL putArrOpt(obj, "webcomponents", m.webcomponents)
+  CALL putArrOpt(obj, "generoPackages", m.generoPackages)
   IF m.hooks.getLength() > 0 THEN
     CALL obj.put("hooks", hooksToJSON(m.hooks))
+  END IF
+  IF m.mavenMirror.url IS NOT NULL THEN
+    VAR mm = util.JSONObject.create()
+    CALL mm.put("url", m.mavenMirror.url)
+    CALL putStrOpt(mm, "auth", m.mavenMirror.auth)
+    CALL obj.put("mavenMirror", mm)
   END IF
   RETURN prettyJSON(obj.toString())
 END FUNCTION

@@ -138,7 +138,7 @@ FUNCTION cmdBdl(args fglpkgutils.TStringArr) RETURNS INT
   DEFINE ok BOOLEAN
   DEFINE pkgDir, err, fglrun STRING
   DEFINE m manifest.TManifest
-  DEFINE i INT
+  DEFINE i, k INT
   IF args.getLength() == 0 THEN
     RETURN runFail("usage: fglpkg bdl <package> <module> [args...]\n       fglpkg bdl --list")
   END IF
@@ -193,16 +193,24 @@ FUNCTION cmdBdl(args fglpkgutils.TStringArr) RETURNS INT
     RETURN runFail(err)
   END IF
 
-  --environment: fglpkg-managed paths prepended to the existing values
+  --environment: set every variable `fglpkg env` manages, not just
+  --FGLLDPATH/CLASSPATH — a program launched through `fglpkg bdl` must
+  --find its package's forms, schemas, images and profile too. Driving
+  --this off rawEnv/rawEnvOrder keeps the child environment in step with
+  --the shell output automatically. mergeEnvVar puts the package paths
+  --first: search-path variables mean fglpkg's entries win; FGLPROFILE
+  --(applied left to right, last wins) means the user's own profile
+  --still overrides a package's.
   VAR home = fglpkgutils.globalHome()
-  VAR fglldpath = env.mergeEnvVar(env.buildFGLLDPATH(home),
-      fgl_getenv("FGLLDPATH"))
-  CALL fgl_setenv("FGLLDPATH", fglldpath)
-  VAR classpath = env.buildJavaClasspath(home)
-  IF classpath.getLength() > 0 THEN
-    CALL fgl_setenv("CLASSPATH",
-        env.mergeEnvVar(classpath, fgl_getenv("CLASSPATH")))
-  END IF
+  VAR raw = env.rawEnv(home)
+  VAR keys = env.rawEnvOrder()
+  FOR k = 1 TO keys.getLength()
+    VAR managed = IIF(raw.contains(keys[k]), raw[keys[k]], NULL)
+    VAR merged = env.mergeEnvVar(managed, fgl_getenv(keys[k]))
+    IF merged IS NOT NULL AND merged.getLength() > 0 THEN
+      CALL fgl_setenv(keys[k], merged)
+    END IF
+  END FOR
 
   --run from the package's program directory (process-wide chdir is fine:
   --we exit with the child's code right after)

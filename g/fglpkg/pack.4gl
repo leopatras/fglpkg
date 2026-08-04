@@ -5,6 +5,7 @@ OPTIONS SHORT CIRCUIT
 PACKAGE fglpkg
 IMPORT os
 IMPORT FGL fglpkg.fglpkgutils
+IMPORT FGL fglpkg.genpkg
 IMPORT FGL fglpkg.glob
 IMPORT FGL fglpkg.ignore
 IMPORT FGL fglpkg.checksum
@@ -63,6 +64,7 @@ FUNCTION buildPackageZip(m manifest.TManifest)
   DEFINE res, empty TPackResult
   DEFINE files TFileMappings
   DEFINE added DICTIONARY OF BOOLEAN
+  DEFINE profileArchivePaths fglpkgutils.TStringArr
   DEFINE err STRING
   DEFINE i INT
 
@@ -87,6 +89,15 @@ FUNCTION buildPackageZip(m manifest.TManifest)
     RETURN FALSE, empty, err
   END IF
 
+  --declared `profile` files are ALWAYS shipped, even when the `files`
+  --globs don't match them and even when .fglpkgignore would exclude
+  --them — the same rule as `bin`, for the same reason: a declared
+  --profile that never reaches the archive is a silently broken package
+  LET err = stageProfileFiles(m, added, files, profileArchivePaths)
+  IF err IS NOT NULL THEN
+    RETURN FALSE, empty, err
+  END IF
+
   --stage the tree and create the zip with the external tool
   VAR staging = fglpkgutils.makeTempDir()
   FOR i = 1 TO files.getLength()
@@ -98,11 +109,20 @@ FUNCTION buildPackageZip(m manifest.TManifest)
           SFMT("cannot add %1 to zip", files[i].diskPath)
     END IF
   END FOR
-  --always include a publish-safe manifest (no devDependencies)
+  --always include a publish-safe manifest (no devDependencies); the
+  --shipped copy carries the staged profile paths and the PACKAGE
+  --namespace set (generoPackages, GIS-346 Phase 1) so the consumer can
+  --materialize a namespace-correct merged root without re-reading source
   IF NOT added.contains(manifest.MANIFEST_FILENAME) THEN
+    VAR pub = manifest.publishCopy(m)
+    CALL pub.profile.clear()
+    FOR i = 1 TO profileArchivePaths.getLength()
+      LET pub.profile[i] = profileArchivePaths[i]
+    END FOR
+    CALL recordGeneroPackages(pub, files, m.programs)
     CALL fglpkgutils.writeStringToFile(
         os.Path.join(staging, manifest.MANIFEST_FILENAME),
-        manifest.toJSONString(manifest.publishCopy(m)) || "\n")
+        manifest.toJSONString(pub) || "\n")
   END IF
 
   VAR zipPath = fglpkgutils.makeTempName() || ".zip"
@@ -323,4 +343,147 @@ PRIVATE FUNCTION walkTreeInt(
   IF h > 0 THEN
     CALL os.Path.dirClose(h)
   END IF
+END FUNCTION
+
+#+stages each declared `profile` file, resolved against the package
+#+root, recording its archive path (declaration order) for the shipped
+#+manifest — port of cli.go stageProfileFiles. The port has no
+#+importRoot support (documented gap), so the archive path is the
+#+root-joined relative path itself.
+PRIVATE FUNCTION stageProfileFiles(
+    m manifest.TManifest, added DICTIONARY OF BOOLEAN,
+    files TFileMappings, outPaths fglpkgutils.TStringArr)
+    RETURNS STRING
+  DEFINE i INT
+  VAR root = m.root
+  IF root IS NULL OR root.getLength() == 0 THEN
+    LET root = "."
+  END IF
+  FOR i = 1 TO m.profile.getLength()
+    VAR profilePath = m.profile[i]
+    VAR fullPath = os.Path.join(root, profilePath)
+    IF NOT os.Path.exists(fullPath) THEN
+      RETURN SFMT('profile file "%1" not found: stat %2: no such file or directory',
+          profilePath, fullPath)
+    END IF
+    IF os.Path.isDirectory(fullPath) THEN
+      RETURN SFMT('profile file "%1" is a directory, not a file', profilePath)
+    END IF
+    VAR archivePath = fglpkgutils.backslash2slash(fullPath)
+    IF fglpkgutils.startsWith(archivePath, "./") THEN
+      LET archivePath = archivePath.subString(3, archivePath.getLength())
+    END IF
+    IF NOT added.contains(archivePath) THEN
+      VAR fi = files.getLength() + 1
+      LET files[fi].diskPath = fullPath
+      LET files[fi].zipPath = archivePath
+      LET added[archivePath] = TRUE
+    END IF
+    LET outPaths[outPaths.getLength() + 1] = archivePath
+  END FOR
+  RETURN NULL
+END FUNCTION
+
+#+computes the PACKAGE namespace set for the staged package and records
+#+it on the publish-safe manifest — port of cli.go recordGeneroPackages
+#+/ scanGeneroPackages. A shipped library module's namespace is its
+#+archive-path directory; a .42m is excluded when it is a declared
+#+program (by basename), a flat-root module, or a module whose ADJACENT
+#+source .4gl declares no PACKAGE. An author-declared set wins over the
+#+computed one (with a drift warning when both are non-empty and differ).
+PRIVATE FUNCTION recordGeneroPackages(
+    pub manifest.TManifest, files TFileMappings,
+    programs fglpkgutils.TStringArr)
+  DEFINE programBase, nsSet DICTIONARY OF BOOLEAN
+  DEFINE computed, declared fglpkgutils.TStringArr
+  DEFINE i INT
+  FOR i = 1 TO programs.getLength()
+    LET programBase[os.Path.baseName(programs[i]) || ".42m"] = TRUE
+  END FOR
+  FOR i = 1 TO files.getLength()
+    VAR ap = fglpkgutils.backslash2slash(files[i].zipPath)
+    IF NOT fglpkgutils.endsWith(ap, ".42m") THEN
+      CONTINUE FOR
+    END IF
+    IF programBase.contains(os.Path.baseName(ap)) THEN
+      CONTINUE FOR --declared program — out of namespace, never merged
+    END IF
+    VAR dir = os.Path.dirName(ap)
+    IF dir == "." OR dir IS NULL OR dir == "/" THEN
+      CONTINUE FOR --flat-root module — no namespace, not merged
+    END IF
+    IF sourceDeclaresNoPackage(files[i].diskPath) THEN
+      CONTINUE FOR --adjacent source is a flat/MAIN module in a subdir
+    END IF
+    VAR trimmed = dir
+    IF fglpkgutils.startsWith(trimmed, "/") THEN
+      LET trimmed = trimmed.subString(2, trimmed.getLength())
+    END IF
+    LET nsSet[fglpkgutils.replace(trimmed, "/", ".")] = TRUE
+  END FOR
+  LET computed = nsSet.getKeys()
+  CALL fglpkgutils.sortStringArray(computed)
+
+  LET declared = normalizeNamespaceSet(pub.generoPackages)
+  IF declared.getLength() > 0 THEN
+    CALL declared.copyTo(pub.generoPackages)
+    IF computed.getLength() > 0
+        AND NOT sameStringArr(declared, computed) THEN
+      CALL fglpkgutils.printStderr(SFMT(
+          "warning: declared generoPackages [%1] differ from the package layout [%2]; using the declared set",
+          fglpkgutils.joinArr(declared, " "),
+          fglpkgutils.joinArr(computed, " ")))
+    END IF
+    RETURN
+  END IF
+  CALL computed.copyTo(pub.generoPackages)
+END FUNCTION
+
+#+whether the module's source .4gl is present beside its .42m AND
+#+declares no PACKAGE — i.e. a flat/MAIN module that must not be treated
+#+as a namespaced library. When the source is absent (sources under
+#+lib/ or src/, compiled into a namespace tree), the directory-derived
+#+namespace stands.
+PRIVATE FUNCTION sourceDeclaresNoPackage(src42m STRING) RETURNS BOOLEAN
+  DEFINE ns STRING
+  DEFINE ok BOOLEAN
+  VAR gl = src42m.subString(1, src42m.getLength() - 4) || ".4gl"
+  IF NOT os.Path.exists(gl) THEN
+    RETURN FALSE --no adjacent source — trust the directory layout
+  END IF
+  CALL genpkg.parsePackageDecl(fglpkgutils.readTextFile(gl))
+      RETURNING ns, ok
+  RETURN NOT ok
+END FUNCTION
+
+#+sorted, deduped copy of an author-declared generoPackages list
+PRIVATE FUNCTION normalizeNamespaceSet(in fglpkgutils.TStringArr)
+    RETURNS fglpkgutils.TStringArr
+  DEFINE seen DICTIONARY OF BOOLEAN
+  DEFINE out fglpkgutils.TStringArr
+  DEFINE i INT
+  FOR i = 1 TO in.getLength()
+    VAR s = fglpkgutils.trimWhiteSpace(in[i])
+    IF s IS NULL OR seen.contains(s) THEN
+      CONTINUE FOR
+    END IF
+    LET seen[s] = TRUE
+    LET out[out.getLength() + 1] = s
+  END FOR
+  CALL fglpkgutils.sortStringArray(out)
+  RETURN out
+END FUNCTION
+
+PRIVATE FUNCTION sameStringArr(
+    a fglpkgutils.TStringArr, b fglpkgutils.TStringArr) RETURNS BOOLEAN
+  DEFINE i INT
+  IF a.getLength() != b.getLength() THEN
+    RETURN FALSE
+  END IF
+  FOR i = 1 TO a.getLength()
+    IF a[i] != b[i] THEN
+      RETURN FALSE
+    END IF
+  END FOR
+  RETURN TRUE
 END FUNCTION

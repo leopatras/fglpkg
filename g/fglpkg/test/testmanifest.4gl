@@ -19,6 +19,11 @@ MAIN
   CALL testSerialization()
   CALL testSaveLoadRoundTrip()
   CALL testMavenURL()
+  CALL testCleanRelPath()
+  CALL testProfileValidation()
+  CALL testProfileLint()
+  CALL testMavenMirror()
+  CALL testNewFieldsSerialization()
   TSUMMARY()
 END MAIN
 
@@ -361,17 +366,192 @@ FUNCTION testSaveLoadRoundTrip()
 END FUNCTION
 
 FUNCTION testMavenURL()
-  DEFINE dep manifest.TJavaDependency
+  DEFINE dep, shaded manifest.TJavaDependency
   LET dep.groupId = "com.google.code.gson"
   LET dep.artifactId = "gson"
   LET dep.version = "2.10.1"
+  --empty base defaults to Maven Central
   VAR wantURL =
       "https://repo1.maven.org/maven2/com/google/code/gson/gson/2.10.1/gson-2.10.1.jar"
-  TEQ(manifest.mavenURL(dep), wantURL)
+  TEQ(manifest.mavenURL(dep, NULL), wantURL)
   TEQ(manifest.jarFileName(dep), "gson-2.10.1.jar")
+  --mirror base rewrites only the prefix, Maven2 layout preserved (GIS-365)
+  VAR base = "https://artifactory.acme.example/artifactory/libs-release"
+  VAR wantMirror = base
+      || "/com/google/code/gson/gson/2.10.1/gson-2.10.1.jar"
+  TEQ(manifest.mavenURL(dep, base), wantMirror)
+  --trailing slash on the mirror base is normalized
+  TEQ(manifest.mavenURL(dep, base || "/"), wantMirror)
+  --explicit jar filename is honored against the mirror
+  LET shaded.groupId = "org.example"
+  LET shaded.artifactId = "lib"
+  LET shaded.version = "3.0.0"
+  LET shaded.jar = "lib-3.0.0-shaded.jar"
+  VAR wantShaded =
+      "https://mirror.example/m2/org/example/lib/3.0.0/lib-3.0.0-shaded.jar"
+  TEQ(manifest.mavenURL(shaded, "https://mirror.example/m2"), wantShaded)
   LET dep.jar = "custom.jar"
   TEQ(manifest.jarFileName(dep), "custom.jar")
-  TOK(fglpkgutils.endsWith(manifest.mavenURL(dep), "/custom.jar"))
+  TOK(fglpkgutils.endsWith(manifest.mavenURL(dep, NULL), "/custom.jar"))
+  --per-dependency URL override wins over the mirror
   LET dep.url = "https://example.com/gson.jar"
-  TEQ(manifest.mavenURL(dep), "https://example.com/gson.jar")
+  TEQ(manifest.mavenURL(dep, NULL), "https://example.com/gson.jar")
+  TEQ(manifest.mavenURL(dep, base), "https://example.com/gson.jar")
+END FUNCTION
+
+FUNCTION testCleanRelPath()
+  --Go cleanRelPath = filepath.ToSlash(filepath.Clean(p))
+  TEQ(manifest.cleanRelPath("profiles/app.4gp"), "profiles/app.4gp")
+  TEQ(manifest.cleanRelPath("./profiles/app.4gp"), "profiles/app.4gp")
+  TEQ(manifest.cleanRelPath("a//b"), "a/b")
+  TEQ(manifest.cleanRelPath("a/./b"), "a/b")
+  TEQ(manifest.cleanRelPath("a/../b"), "b")
+  TEQ(manifest.cleanRelPath("a/.."), ".")
+  TEQ(manifest.cleanRelPath(""), ".")
+  TEQ(manifest.cleanRelPath(".."), "..")
+  TEQ(manifest.cleanRelPath("../x"), "../x")
+  TEQ(manifest.cleanRelPath("a/../../b"), "../b")
+  TEQ(manifest.cleanRelPath("a/"), "a")
+  --safeRelPath goes through the cleaned form like Go: an inner ".."
+  --that does not escape the root is fine, an escaping one is not
+  TOK(manifest.safeRelPath("f", "a/../b") IS NULL)
+  TOK(manifest.safeRelPath("f", "a/../../b") IS NOT NULL)
+END FUNCTION
+
+FUNCTION testProfileValidation()
+  DEFINE m manifest.TManifest
+  DEFINE ok BOOLEAN
+  DEFINE err STRING
+  LET m = manifest.newManifest("pkg", "1.0.0", "", "")
+  --the ordinary case still validates
+  LET m.profile[1] = "profiles/app.4gp"
+  CALL manifest.validate(m) RETURNING ok, err
+  TOK(ok)
+  --escaping path rejected, named as profile[0] (0-based like Go)
+  LET m.profile[1] = "../../etc/passwd"
+  LET err = vErr(m)
+  TOK(fglpkgutils.contains(err, "profile[0]"))
+  TOK(fglpkgutils.contains(err, "must not escape the package root"))
+  --empty entry rejected
+  LET m.profile[1] = ""
+  LET err = vErr(m)
+  TOK(fglpkgutils.contains(err, "profile[0]"))
+  TOK(fglpkgutils.contains(err, "must not be empty"))
+  --absolute path rejected
+  LET m.profile[1] = "/etc/passwd"
+  LET err = vErr(m)
+  TOK(fglpkgutils.contains(err, "profile[0]"))
+  TOK(fglpkgutils.contains(err, "must be relative"))
+  --the second entry is reported with its own index
+  LET m.profile[1] = "profiles/app.4gp"
+  LET m.profile[2] = "/abs"
+  TOK(fglpkgutils.contains(vErr(m), "profile[1]"))
+END FUNCTION
+
+FUNCTION testProfileLint()
+  DEFINE m manifest.TManifest
+  LET m = manifest.newManifest("pkg", "1.0.0", "", "")
+  --no profile entries: no warning
+  TOK(manifest.lintProfileDuplicates(m) IS NULL)
+  --distinct entries: no warning
+  LET m.profile[1] = "profiles/app.4gp"
+  LET m.profile[2] = "profiles/other.4gp"
+  TOK(manifest.lintProfileDuplicates(m) IS NULL)
+  --a repeated entry warns with the exact Go message
+  LET m.profile[2] = "profiles/app.4gp"
+  VAR wantDup = "duplicate profile file(s): profiles/app.4gp"
+  TEQ(manifest.lintProfileDuplicates(m), wantDup)
+  --two spellings of one path are a duplicate, reported canonically
+  LET m.profile[2] = "./profiles/app.4gp"
+  TEQ(manifest.lintProfileDuplicates(m), wantDup)
+  --several duplicates are listed sorted
+  CALL m.profile.clear()
+  LET m.profile[1] = "b/x.4gp"
+  LET m.profile[2] = "b/x.4gp"
+  LET m.profile[3] = "a/y.4gp"
+  LET m.profile[4] = "a/y.4gp"
+  VAR wantDups = "duplicate profile file(s): a/y.4gp, b/x.4gp"
+  TEQ(manifest.lintProfileDuplicates(m), wantDups)
+END FUNCTION
+
+FUNCTION testMavenMirror()
+  DEFINE m manifest.TManifest
+  DEFINE ok BOOLEAN
+  DEFINE err STRING
+  LET m = manifest.newManifest("test", "1.0.0", "", "")
+  --valid bearer mirror
+  LET m.mavenMirror.url = "https://art.example/artifactory/libs"
+  LET m.mavenMirror.auth = "bearer"
+  CALL manifest.validate(m) RETURNING ok, err
+  TOK(ok)
+  --empty auth defaults through
+  LET m.mavenMirror.auth = NULL
+  CALL manifest.validate(m) RETURNING ok, err
+  TOK(ok)
+  --empty url rejected
+  LET m.mavenMirror.url = "  "
+  LET m.mavenMirror.auth = "bearer"
+  TEQ(vErr(m), "mavenMirror requires a non-empty 'url'")
+  --auth without a url is a mirror block missing its url
+  LET m.mavenMirror.url = NULL
+  TEQ(vErr(m), "mavenMirror requires a non-empty 'url'")
+  --unknown auth scheme rejected
+  LET m.mavenMirror.url = "https://art.example/artifactory/libs"
+  LET m.mavenMirror.auth = "token"
+  VAR wantAuth =
+      'mavenMirror has unknown auth "token" (expected bearer|basic|apikey|anonymous)'
+  TEQ(vErr(m), wantAuth)
+END FUNCTION
+
+FUNCTION testNewFieldsSerialization()
+  DEFINE m, m2 manifest.TManifest
+  DEFINE ok BOOLEAN
+  DEFINE err STRING
+  LET m = manifest.newManifest("p", "1.0.0", "desc", "me")
+  --absent fields are omitted
+  VAR js = manifest.toJSONString(m)
+  TOK(NOT fglpkgutils.contains(js, '"profile"'))
+  TOK(NOT fglpkgutils.contains(js, '"generoPackages"'))
+  TOK(NOT fglpkgutils.contains(js, '"mavenMirror"'))
+  --populated fields land at their Go struct positions
+  LET m.programs[1] = "PoiConvert"
+  LET m.profile[1] = "profiles/app.4gp"
+  LET m.webcomponents[1] = "MyChart"
+  LET m.generoPackages[1] = "com.acme.db"
+  LET m.mavenMirror.url = "https://art.example/artifactory/libs"
+  LET js = manifest.toJSONString(m)
+  TOK(js.getIndexOf('"programs"', 1) < js.getIndexOf('"profile"', 1))
+  TOK(js.getIndexOf('"profile"', 1) < js.getIndexOf('"webcomponents"', 1))
+  TOK(js.getIndexOf('"webcomponents"', 1) < js.getIndexOf('"generoPackages"', 1))
+  TOK(js.getIndexOf('"generoPackages"', 1) < js.getIndexOf('"mavenMirror"', 1))
+  --mavenMirror: url always present, auth omitted when empty
+  VAR wantMM =
+      '"mavenMirror": {\n    "url": "https://art.example/artifactory/libs"\n  }'
+  TOK(fglpkgutils.contains(js, wantMM))
+  LET m.mavenMirror.auth = "basic"
+  LET js = manifest.toJSONString(m)
+  TOK(fglpkgutils.contains(js, '"auth": "basic"'))
+  --the strict unknown-field checker accepts the new keys and the values
+  --round-trip through parse
+  LET m2 = mustLoad('{"name":"p","version":"1.0.0",'
+      || '"profile":["profiles/app.4gp"],'
+      || '"generoPackages":["com.acme.db","com.acme.util"],'
+      || '"mavenMirror":{"url":"https://m.example/repo","auth":"apikey"}}')
+  TEQ(m2.profile.getLength(), 1)
+  TEQ(m2.profile[1], "profiles/app.4gp")
+  TEQ(m2.generoPackages.getLength(), 2)
+  TEQ(m2.generoPackages[2], "com.acme.util")
+  TEQ(m2.mavenMirror.url, "https://m.example/repo")
+  TEQ(m2.mavenMirror.auth, "apikey")
+  --save/load round-trip stays byte-stable
+  VAR dir = fglpkgutils.makeTempDir()
+  CALL manifest.save(m, dir) RETURNING ok, err
+  TOK(ok)
+  CALL manifest.load(dir) RETURNING ok, m2, err
+  TOK(ok)
+  TEQ(m2.profile[1], "profiles/app.4gp")
+  TEQ(m2.generoPackages[1], "com.acme.db")
+  TEQ(m2.mavenMirror.auth, "basic")
+  TEQ(manifest.toJSONString(m2), manifest.toJSONString(m))
+  CALL fglpkgutils.rmrf(dir)
 END FUNCTION

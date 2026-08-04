@@ -12,7 +12,9 @@ IMPORT FGL fglpkg.credentials
 IMPORT FGL fglpkg.registry
 IMPORT FGL fglpkg.lockfile
 IMPORT FGL fglpkg.installer
+IMPORT FGL fglpkg.materialize
 IMPORT FGL fglpkg.env
+IMPORT FGL fglpkg.shell
 IMPORT FGL fglpkg.hooks
 IMPORT FGL fglpkg.pack
 IMPORT FGL fglpkg.oauth
@@ -89,6 +91,8 @@ FUNCTION cliExecute() RETURNS INT
       RETURN cmdList(args)
     WHEN "env"
       RETURN cmdEnv(args)
+    WHEN "relink"
+      RETURN cmdRelink(args)
     WHEN "search"
       RETURN cmdSearch(args)
     WHEN "info"
@@ -282,6 +286,7 @@ PRIVATE FUNCTION cmdInstall(args fglpkgutils.TStringArr) RETURNS INT
     IF NOT runHookCmd(m, "preinstall") THEN
       RETURN 1
     END IF
+    CALL installer.setMavenBase(resolveMavenMirror(m))
     CALL installer.installAll(m, ".", home, flags.force, flags.production)
         RETURNING ok, err
     IF NOT ok THEN
@@ -298,6 +303,7 @@ PRIVATE FUNCTION cmdInstall(args fglpkgutils.TStringArr) RETURNS INT
   IF NOT ok THEN
     RETURN fail(err)
   END IF
+  CALL installer.setMavenBase(resolveMavenMirror(m))
   CALL genero.detect() RETURNING gok, gv, err
   IF NOT gok THEN
     RETURN fail(SFMT("cannot detect Genero version: %1", err))
@@ -540,7 +546,109 @@ PRIVATE FUNCTION cmdRemove(args fglpkgutils.TStringArr) RETURNS INT
   IF NOT ok THEN
     RETURN fail(err)
   END IF
+  --rebuild the merged root so the removed package's modules disappear
+  --from it, and refresh the classpath anchor — both best-effort: a
+  --stale cache must never block a remove (GIS-346)
+  CALL installer.syncAfterRemove(home, ".")
   RETURN 0
+END FUNCTION
+
+--─── relink ─────────────────────────────────────────────────────────────────
+
+#+rebuilds the derived, PACKAGE-correct merged FGLLDPATH root(s) from
+#+the installed per-package stores — port of cmdRelink (GIS-346 Phase 6)
+PRIVATE FUNCTION cmdRelink(args fglpkgutils.TStringArr) RETURNS INT
+  DEFINE rest fglpkgutils.TStringArr
+  DEFINE forceLocal, forceGlobal, force, did BOOLEAN
+  DEFINE err STRING
+  CALL parseFlags(args) RETURNING rest, forceLocal, forceGlobal, force
+  IF rest.getLength() > 0 THEN
+    RETURN fail(SFMT('relink takes no arguments (got "%1")', rest[1]))
+  END IF
+  IF forceLocal AND forceGlobal THEN
+    RETURN fail("--local and --global are mutually exclusive")
+  END IF
+
+  LET did = FALSE
+  --local scope: when forced, or by default when inside a project
+  IF NOT forceGlobal
+      AND (forceLocal OR fglpkgutils.isProjectDir(".")) THEN
+    --absolute home so the printed merged-dir path matches Go's
+    --filepath.Join(os.Getwd(), ".fglpkg")
+    LET err = relinkScope(
+        os.Path.join(os.Path.pwd(), ".fglpkg"), ".", TRUE, "local")
+    IF err IS NOT NULL THEN
+      RETURN fail(err)
+    END IF
+    LET did = TRUE
+  END IF
+  --global scope: when forced, or by default (always)
+  IF NOT forceLocal THEN
+    LET err = relinkScope(fglpkgutils.globalHome(), ".", FALSE, "global")
+    IF err IS NOT NULL THEN
+      RETURN fail(err)
+    END IF
+    LET did = TRUE
+  END IF
+  IF NOT did THEN
+    DISPLAY "Nothing to relink."
+  END IF
+  RETURN 0
+END FUNCTION
+
+#+rebuilds one scope's merged root and prints a one-line summary; the
+#+diagnostic command is also the place that surfaces which packages had
+#+their namespaces inferred from layout (published before namespaces
+#+were recorded)
+PRIVATE FUNCTION relinkScope(
+    home STRING, projectDir STRING, recordLock BOOLEAN, label STRING)
+    RETURNS STRING
+  DEFINE res materialize.TResult
+  DEFINE err STRING
+  DEFINE modules, pkgs, i INT
+  CALL installer.relink(home, projectDir, recordLock) RETURNING res, err
+  IF err IS NOT NULL THEN
+    RETURN err
+  END IF
+  LET modules = 0
+  LET pkgs = 0
+  VAR names = res.owned.getKeys()
+  FOR i = 1 TO names.getLength()
+    IF res.owned[names[i]].getLength() > 0 THEN
+      LET pkgs = pkgs + 1
+      LET modules = modules + res.owned[names[i]].getLength()
+    END IF
+  END FOR
+  IF modules == 0 THEN
+    DISPLAY SFMT("%1: no namespaced packages to merge (%2)",
+        label, installer.mergedDir(home))
+  ELSE
+    DISPLAY SFMT("%1: linked %2 module(s) from %3 package(s) into %4",
+        label, modules, pkgs, installer.mergedDir(home))
+  END IF
+  FOR i = 1 TO res.inferred.getLength()
+    DISPLAY SFMT('  note: "%1" has no recorded namespaces; inferred [%2] from its layout — republish it with a current fglpkg to record them',
+        res.inferred[i],
+        fglpkgutils.joinArr(res.namespaces[res.inferred[i]], " "))
+  END FOR
+  RETURN NULL
+END FUNCTION
+
+#+resolves the Maven mirror base for JAR downloads (GIS-365), in
+#+decreasing precedence: FGLPKG_MAVEN_URL, then the project manifest's
+#+mavenMirror block. (The Go binary additionally consults a global
+#+config.json mavenMirror; the port has no global-config module —
+#+documented gap.) Returns NULL for public Maven Central.
+PRIVATE FUNCTION resolveMavenMirror(m manifest.TManifest) RETURNS STRING
+  VAR v = fglpkgutils.trimWhiteSpace(
+      fglpkgutils.getEnvDefault("FGLPKG_MAVEN_URL", NULL))
+  IF v IS NOT NULL AND v.getLength() > 0 THEN
+    RETURN v
+  END IF
+  IF m.mavenMirror.url IS NOT NULL THEN
+    RETURN fglpkgutils.trimWhiteSpace(m.mavenMirror.url)
+  END IF
+  RETURN NULL
 END FUNCTION
 
 PRIVATE FUNCTION cmdUpdate(args fglpkgutils.TStringArr) RETURNS INT
@@ -554,6 +662,7 @@ PRIVATE FUNCTION cmdUpdate(args fglpkgutils.TStringArr) RETURNS INT
   IF NOT ok THEN
     RETURN fail(SFMT("failed to load %1: %2", manifest.MANIFEST_FILENAME, err))
   END IF
+  CALL installer.setMavenBase(resolveMavenMirror(m))
   DISPLAY "Ignoring lock file and re-resolving all dependencies..."
   CALL installer.installAll(m, ".", home, TRUE, FALSE) RETURNING ok, err
   IF NOT ok THEN
@@ -585,36 +694,107 @@ END FUNCTION
 --─── env ────────────────────────────────────────────────────────────────────
 
 PRIVATE FUNCTION cmdEnv(args fglpkgutils.TStringArr) RETURNS INT
-  DEFINE rest fglpkgutils.TStringArr
-  DEFINE forceLocal, forceGlobal, force, gst, gwa BOOLEAN
-  DEFINE lines fglpkgutils.TStringArr
-  DEFINE i INT
-  CALL parseFlags(args) RETURNING rest, forceLocal, forceGlobal, force
-  FOR i = 1 TO args.getLength()
-    IF args[i] == "--gst" THEN
-      LET gst = TRUE
-    END IF
-    IF args[i] == "--gwa" THEN
-      LET gwa = TRUE
-    END IF
-  END FOR
-  VAR home = fglpkgutils.globalHome()
-  IF gwa THEN
-    LET lines = env.generateGWA(home)
-  ELSE
-    VAR useLocal = forceLocal OR gst
-    IF NOT forceGlobal AND NOT useLocal THEN
-      LET useLocal = fglpkgutils.isProjectDir(".")
-    END IF
+  DEFINE fLocal, fGlobal, fGst, fGwa, shellGiven, ok BOOLEAN
+  DEFINE shellName STRING
+  DEFINE lines, warnings fglpkgutils.TStringArr
+  DEFINE i, j INT
+
+  --env gets its own parser (port of parseEnvFlags): --shell takes a
+  --value, in both the "--shell sh" and "--shell=sh" spellings, which
+  --the shared parseFlags cannot express. Unknown arguments are rejected.
+  LET shellName = shell.defaultShell()
+  LET i = 1
+  WHILE i <= args.getLength()
+    VAR a = args[i]
     CASE
-      WHEN gst
-        LET lines = env.generateGST(home)
-      WHEN useLocal
-        LET lines = env.generateLocal(home)
+      WHEN a == "--local" OR a == "-l"
+        LET fLocal = TRUE
+      WHEN a == "--global" OR a == "-g"
+        LET fGlobal = TRUE
+      WHEN a == "--gst"
+        LET fGst = TRUE
+      WHEN a == "--gwa"
+        LET fGwa = TRUE
+      WHEN a == "--shell"
+        IF i + 1 > args.getLength() THEN
+          RETURN fail(SFMT("--shell requires a value (want: %1)",
+                  shell.shellValues()))
+        END IF
+        LET i = i + 1
+        CALL shell.parseShell(args[i]) RETURNING shellName, ok
+        IF NOT ok THEN
+          RETURN fail(SFMT('invalid --shell "%1" (want: %2)',
+                  args[i], shell.shellValues()))
+        END IF
+        LET shellGiven = TRUE
+      WHEN fglpkgutils.startsWith(a, "--shell=")
+        VAR v = a.subString(9, a.getLength())
+        CALL shell.parseShell(v) RETURNING shellName, ok
+        IF NOT ok THEN
+          RETURN fail(SFMT('invalid --shell "%1" (want: %2)',
+                  v, shell.shellValues()))
+        END IF
+        LET shellGiven = TRUE
       OTHERWISE
-        LET lines = env.generateExports(home)
+        RETURN fail(SFMT('unknown argument "%1"', a))
     END CASE
+    LET i = i + 1
+  END WHILE
+  IF fLocal AND fGlobal THEN
+    RETURN fail("--local and --global are mutually exclusive")
   END IF
+  IF fGst AND fGwa THEN
+    RETURN fail("--gst and --gwa are mutually exclusive")
+  END IF
+  ----shell, --gst and --gwa all select an output format, and only one
+  --of them can win; silence here would teach the wrong model twice
+  IF shellGiven AND fGst THEN
+    RETURN fail("--shell does not apply to --gst: Genero Studio output is a fixed file format, not shell syntax")
+  END IF
+  IF shellGiven AND fGwa THEN
+    RETURN fail("--shell does not apply to --gwa: it emits gwabuildtool flags, not shell statements")
+  END IF
+
+  VAR home = fglpkgutils.globalHome()
+  IF fGwa THEN
+    --orthogonal output mode, not an additional export line
+    LET lines = env.generateGWA(home)
+    FOR i = 1 TO lines.getLength()
+      DISPLAY lines[i]
+    END FOR
+    RETURN 0
+  END IF
+
+  ----gst always implies local; otherwise context-aware: inside a
+  --project directory (has .fglpkg/ or fglpkg.json), default to local
+  VAR useLocal = fLocal OR fGst
+  IF NOT fGlobal AND NOT useLocal THEN
+    LET useLocal = fglpkgutils.isProjectDir(".")
+  END IF
+  CASE
+    WHEN fGst
+      LET lines = env.generateGST(home)
+    WHEN fGlobal
+      --explicit --global emits the global scope only, never merging in
+      --the current project's local .fglpkg/ packages (GIS-290)
+      LET lines = env.generateGlobal(home, shellName)
+    WHEN useLocal
+      LET lines = env.generateLocal(home, shellName)
+    OTHERWISE
+      LET lines = env.generateExports(home, shellName)
+  END CASE
+  --diagnostics go to STDERR, never stdout: this command's stdout is
+  --consumed by eval "$(fglpkg env)" and, under --gst, must stay a
+  --strict VAR=value list. One warning can span several physical lines;
+  --every line carries the prefix so grepping stderr for "warning:"
+  --gets the whole diagnostic.
+  LET warnings = env.envWarnings()
+  FOR i = 1 TO warnings.getLength()
+    VAR wLines = fglpkgutils.splitOnChar(warnings[i], "\n")
+    FOR j = 1 TO wLines.getLength()
+      CALL fglpkgutils.printStderr(SFMT("warning: %1", wLines[j]))
+    END FOR
+  END FOR
   FOR i = 1 TO lines.getLength()
     DISPLAY lines[i]
   END FOR

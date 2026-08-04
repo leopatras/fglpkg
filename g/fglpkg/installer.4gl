@@ -13,8 +13,10 @@ IMPORT util
 IMPORT FGL fglpkg.fglpkgutils
 IMPORT FGL fglpkg.glob
 IMPORT FGL fglpkg.checksum
+IMPORT FGL fglpkg.classpath
 IMPORT FGL fglpkg.genero
 IMPORT FGL fglpkg.manifest
+IMPORT FGL fglpkg.materialize
 IMPORT FGL fglpkg.registry
 IMPORT FGL fglpkg.resolver
 IMPORT FGL fglpkg.lockfile
@@ -30,6 +32,16 @@ PUBLIC TYPE TInstalledPackages DYNAMIC ARRAY OF TInstalledPackage
 --tokens used for authenticated downloads; wired by the CLI at startup
 DEFINE _githubToken STRING
 DEFINE _registryToken STRING
+
+--Maven mirror base for JAR downloads (GIS-365); wired by the CLI from
+--FGLPKG_MAVEN_URL or the project manifest's mavenMirror block. NULL/""
+--means public Maven Central (manifest.DEFAULT_MAVEN_BASE).
+DEFINE _mavenBase STRING
+
+#+sets the resolved Maven mirror base for this run ("" = Maven Central)
+FUNCTION setMavenBase(base STRING)
+  LET _mavenBase = base
+END FUNCTION
 
 FUNCTION setTokens(githubToken STRING, registryToken STRING)
   LET _githubToken = githubToken
@@ -62,15 +74,33 @@ FUNCTION installAll(
       DISPLAY SFMT("warning: cannot read lock file: %1 — re-resolving", err)
     ELSE
       VAR vr = lockfile.validate(lf, m, genero.versionString(gv),
-          fglpkgutils.packagesDir(home), fglpkgutils.webcomponentsDir(home))
+          fglpkgutils.packagesDir(home), fglpkgutils.webcomponentsDir(home),
+          fglpkgutils.jarsDir(home))
       IF lockfile.validationNeedsResolve(vr) THEN
         DISPLAY SFMT("Lock file is stale (%1) — re-resolving...",
-            vr.manifestMismatch)
+            lockfile.staleReason(vr))
       ELSE
         IF vr.generoMismatch IS NOT NULL THEN
           DISPLAY SFMT("warning: %1", vr.generoMismatch)
         END IF
         IF lockfile.validationIsClean(vr) THEN
+          --build the merged root when it is MISSING — the migration case
+          --(fglpkg upgraded on an already-installed project, or
+          --.fglpkg/merged deleted); otherwise install/remove have kept
+          --it current, so skip the redundant rebuild
+          IF NOT mergedRootExists(home) THEN
+            LET err = syncMergedRoot(home, projectDir, NOT production)
+            IF err IS NOT NULL THEN
+              RETURN FALSE, err
+            END IF
+          END IF
+          --heal a missing/stale classpath anchor even on a no-op install
+          --(jars installed by a pre-anchor fglpkg, or the anchor deleted
+          --by hand); sync skips the write when already current
+          LET err = classpath.sync(fglpkgutils.jarsDir(home))
+          IF err IS NOT NULL THEN
+            RETURN FALSE, err
+          END IF
           DISPLAY SFMT("Lock file is up to date (Genero %1). Nothing to install.",
               genero.versionString(gv))
           RETURN TRUE, NULL
@@ -78,6 +108,11 @@ FUNCTION installAll(
         DISPLAY SFMT("Installing from lock file (Genero %1)...",
             genero.versionString(gv))
         CALL installFromLock(lf, home, production) RETURNING ok, err
+        IF NOT ok THEN
+          RETURN ok, err
+        END IF
+        CALL finishInstall(home, projectDir, production)
+            RETURNING ok, err
         RETURN ok, err
       END IF
     END IF
@@ -97,7 +132,7 @@ FUNCTION installAll(
   --write the lock before installing (not with --production: it would
   --drop dev entries that should remain recorded)
   IF NOT production THEN
-    VAR lfNew = lockfile.fromPlan(plan, m)
+    VAR lfNew = lockfile.fromPlan(plan, m, _mavenBase)
     CALL lockfile.save(lfNew, projectDir) RETURNING ok, err
     IF NOT ok THEN
       DISPLAY SFMT("warning: could not write lock file: %1", err)
@@ -107,7 +142,32 @@ FUNCTION installAll(
   END IF
 
   CALL installFromPlan(plan, home) RETURNING ok, err
+  IF NOT ok THEN
+    RETURN ok, err
+  END IF
+  CALL finishInstall(home, projectDir, production) RETURNING ok, err
   RETURN ok, err
+END FUNCTION
+
+#+post-install synchronization shared by the lock and plan paths: the
+#+jar set is settled, so bring the CLASSPATH anchor in line with it
+#+(write when jars exist, delete when none remain — env only REFERENCES
+#+the anchor, so it must be kept current here or it goes stale), then
+#+materialize the PACKAGE-correct merged FGLLDPATH root. A namespace
+#+clash aborts (strict one-package-per-namespace, GIS-359).
+PRIVATE FUNCTION finishInstall(
+    home STRING, projectDir STRING, production BOOLEAN)
+    RETURNS(BOOLEAN, STRING)
+  DEFINE err STRING
+  LET err = classpath.sync(fglpkgutils.jarsDir(home))
+  IF err IS NOT NULL THEN
+    RETURN FALSE, err
+  END IF
+  LET err = syncMergedRoot(home, projectDir, NOT production)
+  IF err IS NOT NULL THEN
+    RETURN FALSE, err
+  END IF
+  RETURN TRUE, NULL
 END FUNCTION
 
 #+installs every entry of the lock file using pinned URLs and checksums.
@@ -239,7 +299,7 @@ FUNCTION installFromLock(lf lockfile.TLockfile, home STRING, production BOOLEAN)
       CONTINUE FOR
     END IF
     LET j = tasks.getLength() + 1
-    LET tasks[j].url = manifest.mavenURL(dep)
+    LET tasks[j].url = manifest.mavenURL(dep, _mavenBase)
     LET tasks[j].checksum = dep.checksum
     LET tasks[j].name = manifest.jarFileName(dep)
     LET tasks[j].dest = os.Path.join(fglpkgutils.jarsDir(home), manifest.jarFileName(dep))
@@ -346,7 +406,7 @@ FUNCTION installFromPlan(plan resolver.TPlan, home STRING)
       CONTINUE FOR
     END IF
     LET j = tasks.getLength() + 1
-    LET tasks[j].url = manifest.mavenURL(plan.jars[i])
+    LET tasks[j].url = manifest.mavenURL(plan.jars[i], _mavenBase)
     LET tasks[j].checksum = plan.jars[i].checksum
     LET tasks[j].name = manifest.jarFileName(plan.jars[i])
     LET tasks[j].dest = dest
@@ -1023,5 +1083,191 @@ PRIVATE FUNCTION checkZipTools()
       CALL fglpkgutils.myErr(
           "the 'unzip' tool is required to extract packages — install it with your system package manager")
     END IF
+  END IF
+END FUNCTION
+
+--─── merged FGLLDPATH root (GIS-346) ─────────────────────────────────────────
+
+#+this scope's derived, PACKAGE-correct merged FGLLDPATH root
+#+(home/merged) — a rebuildable cache materialized from the per-package
+#+stores; see materialize.4gl and specs/package-layout-materialized-root.md
+FUNCTION mergedDir(home STRING) RETURNS STRING
+  RETURN os.Path.join(home, "merged")
+END FUNCTION
+
+#+whether this scope's merged root is present and non-empty (so a
+#+fast-path install can skip a redundant rebuild)
+FUNCTION mergedRootExists(home STRING) RETURNS BOOLEAN
+  DEFINE entry STRING
+  DEFINE found BOOLEAN
+  VAR h = os.Path.dirOpen(mergedDir(home))
+  IF h <= 0 THEN
+    RETURN FALSE
+  END IF
+  LET found = FALSE
+  WHILE TRUE
+    LET entry = os.Path.dirNext(h)
+    IF entry IS NULL THEN
+      EXIT WHILE
+    END IF
+    IF entry != "." AND entry != ".." THEN
+      LET found = TRUE
+      EXIT WHILE
+    END IF
+  END WHILE
+  CALL os.Path.dirClose(h)
+  RETURN found
+END FUNCTION
+
+#+rebuilds this scope's merged FGLLDPATH root from the installed stores;
+#+when recordLock is TRUE, also records each package's namespaces and
+#+materialized files into the project lock. A namespace clash is
+#+returned so the caller can decide (install aborts on it; removal
+#+ignores it — a stale merged root must never block a remove). Any other
+#+(I/O) failure is non-fatal: the stores are intact, so it is reported
+#+as a warning and 'fglpkg relink' can recover.
+FUNCTION syncMergedRoot(home STRING, projectDir STRING, recordLock BOOLEAN)
+    RETURNS STRING
+  DEFINE res materialize.TResult
+  DEFINE err STRING
+  CALL materializeAndRecord(home, projectDir, recordLock)
+      RETURNING res, err
+  IF err IS NOT NULL THEN
+    IF fglpkgutils.contains(err,
+        "both declare the Genero PACKAGE namespace") THEN
+      RETURN err
+    END IF
+    CALL fglpkgutils.printStderr(
+        SFMT("warning: could not build merged FGLLDPATH root: %1", err))
+    CALL fglpkgutils.printStderr(
+        "  the packages are installed; run 'fglpkg relink' to retry.")
+    RETURN NULL
+  END IF
+  RETURN NULL
+END FUNCTION
+
+#+rebuilds this scope's merged root and — when recordLock — records
+#+ownership into the project lock. Returns the result (including the
+#+packages whose namespaces were inferred from layout) and any error
+#+verbatim (a namespace clash included). Inference notes are
+#+deliberately NOT printed here: inference is correct and expected for
+#+packages published before namespaces were recorded, so emitting a note
+#+on every automatic install/remove sync would be pure noise — only the
+#+explicit 'fglpkg relink' surfaces the inferred list (see cmdRelink).
+FUNCTION materializeAndRecord(
+    home STRING, projectDir STRING, recordLock BOOLEAN)
+    RETURNS(materialize.TResult, STRING)
+  DEFINE scope materialize.TScope
+  DEFINE res materialize.TResult
+  DEFINE err STRING
+  LET scope.packagesDir = fglpkgutils.packagesDir(home)
+  LET scope.mergedDir = mergedDir(home)
+  CALL materialize.rebuild(scope) RETURNING res, err
+  IF err IS NOT NULL THEN
+    RETURN res, err
+  END IF
+  IF recordLock THEN
+    LET err = applyMaterializationToLock(projectDir, res)
+    IF err IS NOT NULL THEN
+      CALL fglpkgutils.printStderr(
+          SFMT("warning: could not record materialization in %1: %2",
+              lockfile.LOCK_FILENAME, err))
+    END IF
+  END IF
+  RETURN res, NULL
+END FUNCTION
+
+#+patches each locked package with the PACKAGE namespaces it owns and
+#+the merged-root files it materialized, then saves — only when
+#+something changed. A no-op when the project has no lock (a
+#+--production or lockless install), so it never conjures one.
+PRIVATE FUNCTION applyMaterializationToLock(
+    projectDir STRING, res materialize.TResult) RETURNS STRING
+  DEFINE lf lockfile.TLockfile
+  DEFINE ns, files, none fglpkgutils.TStringArr
+  DEFINE ok, changed BOOLEAN
+  DEFINE err STRING
+  DEFINE idx INT
+  IF NOT lockfile.lockExists(projectDir) THEN
+    RETURN NULL
+  END IF
+  CALL lockfile.load(projectDir) RETURNING ok, lf, err
+  IF NOT ok THEN
+    RETURN err
+  END IF
+  LET changed = FALSE
+  FOR idx = 1 TO lf.packages.getLength()
+    VAR name = lf.packages[idx].name
+    CALL none.clear()
+    IF res.namespaces.contains(name) THEN
+      CALL res.namespaces[name].copyTo(ns)
+    ELSE
+      CALL none.copyTo(ns)
+    END IF
+    IF NOT sameStrings(lf.packages[idx].generoPackages, ns) THEN
+      CALL ns.copyTo(lf.packages[idx].generoPackages)
+      LET changed = TRUE
+    END IF
+    IF res.owned.contains(name) THEN
+      CALL res.owned[name].copyTo(files)
+    ELSE
+      CALL none.copyTo(files)
+    END IF
+    IF NOT sameStrings(lf.packages[idx].materialized, files) THEN
+      CALL files.copyTo(lf.packages[idx].materialized)
+      LET changed = TRUE
+    END IF
+  END FOR
+  IF NOT changed THEN
+    RETURN NULL
+  END IF
+  CALL lockfile.save(lf, projectDir) RETURNING ok, err
+  IF NOT ok THEN
+    RETURN err
+  END IF
+  RETURN NULL
+END FUNCTION
+
+#+element-wise equality, treating empty arrays as equal (nil↔[] must
+#+never dirty the lock)
+PRIVATE FUNCTION sameStrings(
+    a fglpkgutils.TStringArr, b fglpkgutils.TStringArr) RETURNS BOOLEAN
+  DEFINE i INT
+  IF a.getLength() != b.getLength() THEN
+    RETURN FALSE
+  END IF
+  FOR i = 1 TO a.getLength()
+    IF a[i] != b[i] THEN
+      RETURN FALSE
+    END IF
+  END FOR
+  RETURN TRUE
+END FUNCTION
+
+#+rebuilds this scope's merged root for 'fglpkg relink', returning the
+#+materialize result and any error (a namespace clash included) so the
+#+command can report what it linked and fail loudly on a clash
+FUNCTION relink(home STRING, projectDir STRING, recordLock BOOLEAN)
+    RETURNS(materialize.TResult, STRING)
+  DEFINE res materialize.TResult
+  DEFINE err STRING
+  CALL materializeAndRecord(home, projectDir, recordLock)
+      RETURNING res, err
+  RETURN res, err
+END FUNCTION
+
+#+best-effort merged-root + classpath-anchor refresh after a removal:
+#+a stale merged root or anchor must never block a remove (a leftover
+#+anchor only lists jars that no longer exist, entries the JVM
+#+classloader silently skips)
+FUNCTION syncAfterRemove(home STRING, projectDir STRING)
+  DEFINE err STRING
+  LET err = classpath.sync(fglpkgutils.jarsDir(home))
+  IF err IS NOT NULL THEN
+  END IF
+  LET err = syncMergedRoot(home, projectDir, TRUE)
+  IF err IS NOT NULL THEN
+    --even a namespace clash must not block the remove; report and go on
+    CALL fglpkgutils.printStderr(SFMT("warning: %1", err))
   END IF
 END FUNCTION

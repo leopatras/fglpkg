@@ -210,16 +210,58 @@ PRIVATE FUNCTION initCommands()
   CALL addCommand("env", "",
       "Print environment variable exports", "",
       "",
-      "fglpkg env [--local|--global|--gst|--gwa]",
+      "fglpkg env [--local|--global|--gst|--gwa] [--shell sh|powershell|cmd]",
       "FLAGS:\n"
       || "  --local, -l              Force local project directory (.fglpkg/)\n"
       || "  --global, -g             Force global home directory (~/.fglpkg/)\n"
       || "  --gst                    Output in Genero Studio format (implies --local)\n"
       || "  --gwa                    Emit --webcomponent flags for gwabuildtool, one\n"
       || "                           per installed COMPONENTTYPE\n"
+      || "  --shell <name>           Shell syntax to emit: sh (aliases bash, zsh),\n"
+      || "                           powershell (alias pwsh), or cmd. Defaults to cmd on\n"
+      || "                           Windows and sh elsewhere. Not valid with --gst/--gwa.\n"
       || "\n"
-      || "Prints shell export lines. Evaluate the output to load them, e.g.\n"
-      || '  eval "$(fglpkg env --global)"\n',
+      || "Prints shell statements that prepend the package paths. Load them with:\n"
+      || '  sh / bash / zsh    eval "$(fglpkg env --global)"\n'
+      || "  PowerShell         fglpkg env --global --shell powershell | Invoke-Expression\n"
+      || "  Command Prompt     fglpkg env --global --shell cmd > setup-env.bat\n"
+      || "                     call setup-env.bat\n"
+      || "\n"
+      || "Use --shell sh under Git Bash or WSL on Windows. Values are quoted only when\n"
+      || "they contain a character the shell would otherwise split on, so paths of\n"
+      || "ordinary characters are emitted exactly as earlier releases emitted them.\n"
+      || "\n"
+      || "Command Prompt cannot represent a path containing a literal '%' or '\"'; fglpkg\n"
+      || "warns on stderr and emits the line anyway. Use --shell powershell for those.\n"
+      || "Prefer a .bat file over 'FOR /F ... DO %i': a %VAR% reference read from stdout\n"
+      || "is not re-expanded, so that recipe silently loses the inherited value.\n"
+      || "\n"
+      || "VARIABLES (each emitted only when a package ships matching files):\n"
+      || "  FGLLDPATH                program modules — .42m/.42r/.42x\n"
+      || "  CLASSPATH                Java jars\n"
+      || "  FGLRESOURCEPATH          .42f .42s .4ad .4st .4sm .4tb .4tm .iem\n"
+      || "  FGLDBPATH                .sch .val .att\n"
+      || "  FGLIMAGEPATH             webcomponents + .png .jpg .gif .svg .bmp .ico\n"
+      || "                           .tiff .ttf\n"
+      || '  FGLPROFILE               config files declared by a package\'s "profile"\n'
+      || "\n"
+      || "Existing values are preserved — fglpkg prepends. Diagnostics (such as two\n"
+      || "packages shipping the same resource basename, where first-on-path wins) are\n"
+      || "written to STDERR so stdout stays safe to eval.\n",
+      FALSE)
+  CALL addCommand("relink", "",
+      "Rebuild the merged FGLLDPATH root from installed packages", "",
+      "",
+      "fglpkg relink [--local|--global]",
+      "FLAGS:\n"
+      || "  --local, -l              Rebuild the local project root (.fglpkg/merged) only\n"
+      || "  --global, -g             Rebuild the global root (~/.fglpkg/merged) only\n"
+      || "\n"
+      || "Rebuilds the derived, PACKAGE-correct merged FGLLDPATH root(s) from the\n"
+      || "installed per-package stores. install/remove keep this current automatically;\n"
+      || "run relink to recover a merged root that was deleted (it is gitignored) or left\n"
+      || "stale by a manual edit of .fglpkg/packages. Idempotent. With no flag it rebuilds\n"
+      || "the local root (when run inside a project) and the global root.\n",
       FALSE)
   CALL addCommand("search", "",
       "Search the registry",
