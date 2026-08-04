@@ -20,3 +20,8 @@ consumers/shadow-v5-consumer/.fglpkg/
 consumers/shadow-v5-consumer/fglpkg.lock
 consumers/java-deps-consumer/.fglpkg/
 consumers/java-deps-consumer/fglpkg.lock
+consumers/merged-root-consumer/.fglpkg/
+consumers/merged-root-consumer/fglpkg.lock
+consumers/merged-root-consumer/registry-fixtures/
+consumers/merged-root-consumer/.fglpkg.json.bak
+consumers/merged-root-consumer/.fglpkg.lock.bak

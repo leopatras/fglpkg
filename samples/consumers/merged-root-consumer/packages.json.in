@@ -1,0 +1,22 @@
+{ "packages": [
+  { "slug": "acme-dblib", "name": "acme-dblib",
+    "description": "GIS-346 demo: name != PACKAGE namespace (com.acme.db)", "genero": "*",
+    "owner": { "partner_id": "sample", "name": "fglpkg samples" },
+    "versions": [ { "version": "1.0.0", "genero": "*", "author": "fglpkg samples", "license": "MIT",
+      "artifacts": [ { "variant": "@VARIANT@", "zip": "acme-dblib-1.0.0-@VARIANT@.zip" } ] } ] },
+  { "slug": "acme-strutils", "name": "acme-strutils",
+    "description": "GIS-346 demo: second namespace (com.acme.util) in the same merged root", "genero": "*",
+    "owner": { "partner_id": "sample", "name": "fglpkg samples" },
+    "versions": [ { "version": "1.0.0", "genero": "*", "author": "fglpkg samples", "license": "MIT",
+      "artifacts": [ { "variant": "@VARIANT@", "zip": "acme-strutils-1.0.0-@VARIANT@.zip" } ] } ] },
+  { "slug": "legacy-report", "name": "legacy-report",
+    "description": "GIS-346 demo: legacy flat package, keeps its per-package FGLLDPATH entry", "genero": "*",
+    "owner": { "partner_id": "sample", "name": "fglpkg samples" },
+    "versions": [ { "version": "1.0.0", "genero": "*", "author": "fglpkg samples", "license": "MIT",
+      "artifacts": [ { "variant": "@VARIANT@", "zip": "legacy-report-1.0.0-@VARIANT@.zip" } ] } ] },
+  { "slug": "clash-dblib", "name": "clash-dblib",
+    "description": "GIS-346 demo: declares com.acme.db too -- installing it must hard-fail (GIS-359)", "genero": "*",
+    "owner": { "partner_id": "sample", "name": "fglpkg samples" },
+    "versions": [ { "version": "1.0.0", "genero": "*", "author": "fglpkg samples", "license": "MIT",
+      "artifacts": [ { "variant": "@VARIANT@", "zip": "clash-dblib-1.0.0-@VARIANT@.zip" } ] } ] }
+] }

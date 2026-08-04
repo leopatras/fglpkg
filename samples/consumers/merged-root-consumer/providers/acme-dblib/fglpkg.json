@@ -1,0 +1,14 @@
+{
+  "name": "acme-dblib",
+  "version": "1.0.0",
+  "description": "GIS-346 demo provider: package NAME (acme-dblib) deliberately differs from its PACKAGE namespace (com.acme.db) -- the GIS-358 case the merged root fixes",
+  "author": "fglpkg samples",
+  "license": "MIT",
+  "repository": "https://github.com/leopatras/fglpkg",
+  "genero": "*",
+  "dependencies": {},
+  "files": [
+    "com/acme/db/*.4gl",
+    "com/acme/db/*.42m"
+  ]
+}

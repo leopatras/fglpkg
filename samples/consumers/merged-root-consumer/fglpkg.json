@@ -1,0 +1,15 @@
+{
+  "name": "sample-merged-root-consumer",
+  "version": "1.0.0",
+  "description": "fglpkg sample consumer demonstrating the GIS-346 materialized merged root: two PACKAGE-namespaced packages (one with name != namespace, GIS-358) served by a single merged FGLLDPATH entry, plus a legacy flat package that keeps its own store entry",
+  "author": "fglpkg samples",
+  "license": "MIT",
+  "genero": "*",
+  "dependencies": {
+    "fgl": {
+      "acme-dblib": "^1.0.0",
+      "acme-strutils": "^1.0.0",
+      "legacy-report": "^1.0.0"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "legacy-report",
+  "version": "1.0.0",
+  "description": "GIS-346 demo provider: a legacy FLAT package (no PACKAGE statement, module at the archive root) -- stays on FGLLDPATH via its own store dir, untouched by the merged root",
+  "author": "fglpkg samples",
+  "license": "MIT",
+  "repository": "https://github.com/leopatras/fglpkg",
+  "genero": "*",
+  "dependencies": {},
+  "files": [
+    "*.4gl",
+    "*.42m"
+  ]
+}
