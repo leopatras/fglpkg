@@ -200,12 +200,26 @@ PRIVATE FUNCTION initCommands()
       || "allowed by the manifest constraints.\n",
       FALSE)
   CALL addCommand("list", "",
-      "List installed packages", "",
+      "List installed dependencies as a tree", "",
       "",
-      "fglpkg list [--local|--global]",
+      "fglpkg list [--local|--global] [--flat] [--depth <n>]",
       "FLAGS:\n"
       || "  --local, -l              Force local project directory (.fglpkg/)\n"
-      || "  --global, -g             Force global home directory (~/.fglpkg/)\n",
+      || "  --global, -g             Force global home directory (~/.fglpkg/)\n"
+      || "  --flat                   One line per installed package, then the JARs, with\n"
+      || "                           no tree structure and no parentage\n"
+      || "  --depth <n>              Limit the tree to n levels (0 = unlimited, default)\n"
+      || "\n"
+      || "Prints the installed dependency tree: at every level, Genero packages and\n"
+      || "webcomponents first, then the Java JARs they pull in. A subtree already shown\n"
+      || 'above is collapsed to a "(*)" leaf rather than repeated.\n'
+      || "\n"
+      || "Package parentage comes from fglpkg.lock. JAR parentage is not recorded there,\n"
+      || "so it is read from each installed package's bundled fglpkg.json — a JAR no\n"
+      || "installed manifest declares is shown at the top level.\n"
+      || "\n"
+      || "Needs a fglpkg.lock in the current directory. Without one — and always under\n"
+      || "--global, which has no lock — the output falls back to --flat.\n",
       FALSE)
   CALL addCommand("env", "",
       "Print environment variable exports", "",

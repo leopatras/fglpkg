@@ -47,10 +47,12 @@ the env rewrite), ~1500 checks.
 
 **Known gaps vs the current Go binary** (never ported — see
 `g/fglpkg/README.md` §Scope for the canonical list): `fglpkg registry`
-+ multi-registry/Artifactory routing + `search --registry`,
-self-update/update-check, `deprecate`, install prune
-(`--no-prune`/`--frozen`), `ReconcileAfterRemove`, `importRoot`,
-manifest lint, global `config.json`.
++ multi-registry/Artifactory routing + `search --registry` + the
+consume-side default registry (GIS-364/#62), package signature
+verification (`--no-verify-signature`, #64), self-update/update-check,
+`deprecate`, install prune (`--no-prune`/`--frozen`),
+`ReconcileAfterRemove`, `importRoot`, manifest lint, global
+`config.json`.
 
 **Decisions confirmed by Leo** (do not re-litigate): flat gwa-style
 layout, `PACKAGE fglpkg`, Genero 4.01 compat target, shell-out zip

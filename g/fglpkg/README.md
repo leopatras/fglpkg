@@ -51,14 +51,16 @@ mirror for JAR downloads (`FGLPKG_MAVEN_URL` / manifest `mavenMirror`).
 **Known gaps vs the current Go binary** (subsystems the port has never
 had; each is a candidate follow-up, not silent drift):
 `fglpkg registry` (multi-registry config, committed repo-level
-registries, `search --registry`, Artifactory provider routing),
-`self-update` + update-check, `deprecate`, install/update pruning
-(`--no-prune`, orphan deletion, hand-edited-manifest convergence
-beyond the lock-staleness re-resolve), remove-side re-resolution
-(`ReconcileAfterRemove`), `importRoot`, manifest lint (`fglpkg lint`,
-pack-time lint warnings), and the global `config.json` (the Maven
-mirror therefore resolves from `FGLPKG_MAVEN_URL` and the project
-manifest only).
+registries, `search --registry`, Artifactory provider routing, and the
+consume-side default registry — GIS-364/#62), package signature
+verification (Layer-1 signing material, `--no-verify-signature` —
+incl. the #64 rebuild fix), `self-update` + update-check, `deprecate`,
+install/update pruning (`--no-prune`, orphan deletion,
+hand-edited-manifest convergence beyond the lock-staleness
+re-resolve), remove-side re-resolution (`ReconcileAfterRemove`),
+`importRoot`, manifest lint (`fglpkg lint`, pack-time lint warnings),
+and the global `config.json` (the Maven mirror therefore resolves from
+`FGLPKG_MAVEN_URL` and the project manifest only).
 
 ## Module map (4GL ← Go)
 
@@ -73,6 +75,7 @@ manifest only).
 | `materialize.4gl` | `internal/materialize` (merged FGLLDPATH root) |
 | `classpath.4gl`   | `internal/classpath` (CLASSPATH anchor jar)    |
 | `shell.4gl`       | `internal/env/shell.go` (per-shell emitters)   |
+| `list.4gl`        | `internal/cli/list.go` (dependency tree) + the list-serving crosscheck helpers |
 | `semver.4gl`      | `internal/semver`                              |
 | `genero.4gl`      | `internal/genero`                              |
 | `resolver.4gl`    | `internal/resolver`                            |

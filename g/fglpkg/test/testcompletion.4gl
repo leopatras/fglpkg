@@ -19,7 +19,7 @@ FUNCTION testLists()
   TOK(fglpkgutils.startsWith(cmds, "audit bdl completion docs env help"))
   --sorted flag list starts with long flags, ends with short ones
   VAR flags = fglpkgutils.joinArr(completion.sortedFlags(), " ")
-  TOK(fglpkgutils.startsWith(flags, "--dry-run --force --format="))
+  TOK(fglpkgutils.startsWith(flags, "--depth --depth= --dry-run --flat --force --format="))
   TOK(fglpkgutils.endsWith(flags, "-f -g -h -l -n -o"))
 END FUNCTION
 

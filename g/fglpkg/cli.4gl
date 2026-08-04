@@ -12,6 +12,7 @@ IMPORT FGL fglpkg.credentials
 IMPORT FGL fglpkg.registry
 IMPORT FGL fglpkg.lockfile
 IMPORT FGL fglpkg.installer
+IMPORT FGL fglpkg.list
 IMPORT FGL fglpkg.materialize
 IMPORT FGL fglpkg.env
 IMPORT FGL fglpkg.shell
@@ -88,7 +89,7 @@ FUNCTION cliExecute() RETURNS INT
     WHEN "update"
       RETURN cmdUpdate(args)
     WHEN "list"
-      RETURN cmdList(args)
+      RETURN list.cmdList(args)
     WHEN "env"
       RETURN cmdEnv(args)
     WHEN "relink"
@@ -671,25 +672,9 @@ PRIVATE FUNCTION cmdUpdate(args fglpkgutils.TStringArr) RETURNS INT
   RETURN 0
 END FUNCTION
 
-PRIVATE FUNCTION cmdList(args fglpkgutils.TStringArr) RETURNS INT
-  DEFINE rest fglpkgutils.TStringArr
-  DEFINE forceLocal, forceGlobal, force, isLocal BOOLEAN
-  DEFINE home STRING
-  DEFINE i INT
-  CALL parseFlags(args) RETURNING rest, forceLocal, forceGlobal, force
-  CALL resolveHome(forceLocal, forceGlobal) RETURNING home, isLocal
-  VAR pkgs = installer.listInstalled(home)
-  IF pkgs.getLength() == 0 THEN
-    DISPLAY "No packages installed."
-    RETURN 0
-  END IF
-  DISPLAY "Installed packages:"
-  FOR i = 1 TO pkgs.getLength()
-    DISPLAY SFMT("  %1 %2",
-        fglpkgutils.padRight(pkgs[i].name, 30), pkgs[i].version)
-  END FOR
-  RETURN 0
-END FUNCTION
+--─── list ───────────────────────────────────────────────────────────────────
+--
+--cmdList lives in list.4gl, with the dependency-tree builder and renderer.
 
 --─── env ────────────────────────────────────────────────────────────────────
 
