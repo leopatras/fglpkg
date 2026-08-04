@@ -24,9 +24,22 @@
 #
 # Uses the Go fglpkg BUILT IN THIS REPO (bin/fglpkg-go), built on demand.
 # Requires a Genero SDK (fglcomp/fglrun) and python3 (mock registry).
+#
+# Windows: run this from Git Bash. Native GNU Make for Windows defaults
+# SHELL to cmd.exe regardless of which shell invoked it (it does not
+# honor an inherited $SHELL the way Unix make does), but every recipe
+# below is POSIX sh (eval, $(...), for loops) -- so force it explicitly.
+ifeq ($(OS),Windows_NT)
+SHELL := C:/Program Files/Git/bin/bash.exe
+.SHELLFLAGS := -c
+PATHSEP := ;
+EXE := .exe
+else
+PATHSEP := :
+endif
 
 REPO := $(abspath ../../..)
-FGLPKG ?= $(REPO)/bin/fglpkg-go
+FGLPKG ?= $(REPO)/bin/fglpkg-go$(EXE)
 FIXTURES := registry-fixtures
 GENERO_MAJOR := $(shell fglcomp -V 2>/dev/null | sed -n '1s/^fglcomp \([0-9][0-9]*\)\..*/\1/p')
 VARIANT := genero$(GENERO_MAJOR)
@@ -35,13 +48,14 @@ PROVIDERS := acme-dblib acme-strutils legacy-report clash-dblib
 .PHONY: run install fixtures where relink clash clean
 
 run: install
-	@eval "$$($(FGLPKG) env)"; \
+	@eval "$$($(FGLPKG) env --shell sh)"; \
 	echo; echo "-- FGLLDPATH (one merged entry + the legacy store dir):"; \
-	echo "$$FGLLDPATH" | tr ':;' '\n\n'; echo; \
+	echo "$$FGLLDPATH" | tr '$(PATHSEP)' '\n'; echo; \
 	fglcomp -M consumer.4gl && fglrun consumer.42m
 
 echo:
-	echo "env: $$($(FGLPKG) env)"
+	echo "env: $$($(FGLPKG) env --shell sh)"
+	$(FGLPKG) env --shell sh > xx
 
 install: fixtures
 	./with-registry.sh $(FGLPKG) install
@@ -66,17 +80,17 @@ fixtures: $(FGLPKG)
 # Watch the compiler resolve each IMPORT FGL: the namespaced modules load
 # out of .fglpkg/merged/..., the legacy one out of its retained store dir.
 where: install
-	@eval "$$($(FGLPKG) env)"; \
+	@eval "$$($(FGLPKG) env --shell sh)"; \
 	fglcomp -M --verbose consumer.4gl 2>&1 | grep -E 'parsing|loading'
 
 # The merged root is a derived cache: delete it, then rebuild it offline
 # from the per-package stores. Running relink twice shows idempotency.
 relink: install
 	@echo "-- simulating a stale/deleted cache: rm -rf .fglpkg/merged"; \
-	rm -rf .fglpkg/merged
-	$(FGLPKG) relink --local
-	@find .fglpkg/merged -type f | sort
-	@echo "-- and again (idempotent):"
+	rm -rf .fglpkg/merged; \
+	$(FGLPKG) relink --local; \
+	find .fglpkg/merged -type f | sort; \
+	echo "-- and again (idempotent):"; \
 	$(FGLPKG) relink --local
 
 # clash-dblib declares com.acme.db, which acme-dblib already owns. The
@@ -97,7 +111,7 @@ clash: install
 
 # build the Go reference binary on demand
 $(FGLPKG):
-	cd $(REPO) && PATH=$$HOME/sdk/go/bin:$$PATH go build -o bin/fglpkg-go ./cmd/fglpkg
+	cd $(REPO) && PATH=$$HOME/sdk/go/bin:$$PATH go build -o bin/fglpkg-go$(EXE) ./cmd/fglpkg
 
 clean:
 	rm -rf .fglpkg fglpkg.lock consumer.42m $(FIXTURES) .fglpkg.json.bak .fglpkg.lock.bak
