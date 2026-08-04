@@ -51,8 +51,63 @@ workflow, but if you're driving fglpkg from git-bash/WSL-style bash on
 Windows (as Claude Code's Bash tool does here), `eval "$(fglpkg env)"`
 silently no-ops (bash treats `SET` as an unknown command, `CLASSPATH`
 never gets set) with no error surfaced — you'll only notice because the
-Java classes aren't found. Set `CLASSPATH` manually in that case instead
-of relying on `eval`.
+Java classes aren't found. **The documented fix** (`docs/user-guide.md`
+"Windows (Git Bash / WSL)"): pass `--shell sh` explicitly — `eval
+"$(fglpkg env --shell sh)"` — which keeps the Windows `;` path separator
+(separator is GOOS-derived, shell syntax is `--shell`-derived, the two
+are independent) but emits `export` lines bash can eval. Applied this to
+`samples/consumers/merged-root-consumer/Makefile`'s `run`/`where` targets
+2026-08-04 — they previously called plain `$(FGLPKG) env` and silently
+no-opped the same way.
+
+## GNU Make on native Windows: SHELL and multi-line recipes
+
+Hit while making `samples/consumers/merged-root-consumer/Makefile` run
+under `make` (GNU Make 4.4.1 "Built for Windows32") + Git Bash, 2026-08-04:
+
+- **This native Windows GNU Make defaults `SHELL` to `cmd.exe`
+  unconditionally** — it does *not* auto-detect `sh.exe`/`bash.exe` on
+  PATH, and does *not* honor an inherited `$SHELL` env var the way Unix
+  make does (confirmed: running `make` from inside Git Bash, which
+  exports `SHELL=/usr/bin/bash.exe`, still executes recipes under
+  `cmd.exe`; even `unset SHELL` first didn't change it). Every recipe
+  written in POSIX sh (`eval`, `$$(...)`, `for`/`do`/`done`, `2>/dev/null`)
+  silently misbehaves under cmd — e.g. `mkdir -p` errors "A subdirectory
+  or file -p already exists" (cmd's `mkdir` treats `-p` as a literal dir
+  name), and `VAR=val cmd` prefix syntax makes cmd try to execute a
+  program literally named `VAR=val` ("The system cannot find the path
+  specified."). **Fix**: force it explicitly at the top of the Makefile,
+  before any `$(shell ...)` call:
+  ```make
+  ifeq ($(OS),Windows_NT)
+  SHELL := C:/Program Files/Git/bin/bash.exe
+  .SHELLFLAGS := -c
+  endif
+  ```
+  (Command-line `make SHELL=... target` still overrides this, since plain
+  `:=` inside the Makefile — not `override` — has lower precedence.)
+- **Separate consecutive non-`@`/`@`-prefixed recipe lines can misfire**
+  even after the SHELL fix above: a target written as multiple physical
+  recipe lines (each its own `make`-spawned shell, e.g. `@echo ...; \` +
+  `rm -rf foo` on one physical line, then `$(FGLPKG) relink --local` as a
+  wholly separate next line) intermittently ran the *next* line's command
+  with mismatched args — `fglpkg relink --local` came back `unknown
+  command: "relink"` even though `make -n` printed the identical resolved
+  command text, and running that exact text manually via `bash.exe -c
+  "..."` outside make worked fine. Root cause not fully isolated (likely
+  a bug in this specific native make.exe's per-recipe-line child-process
+  spawning), but reliably fixed by joining the whole target's recipe into
+  **one** shell invocation via trailing `\` continuations (matching the
+  style already used by this file's `fixtures`/`clash` targets) instead
+  of multiple independent recipe lines. If a Windows sample Makefile
+  target does something inexplicable where the command that ran doesn't
+  match the command that was echoed, try collapsing it to one shell
+  invocation before looking anywhere else.
+- The path-separator display trick `tr ':;' '\n\n'` (splitting on both
+  possible separators to stay OS-agnostic) also splits Windows drive
+  letters (`C:\...` → `C` + `\...`) since `:` is one of the two
+  characters. Use an OS-conditional `PATHSEP` make variable (`;` on
+  `Windows_NT`, `:` otherwise) and `tr '$(PATHSEP)' '\n'` instead.
 
 ## Confirmed working end-to-end
 
