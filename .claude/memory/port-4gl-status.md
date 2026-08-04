@@ -11,9 +11,12 @@ last-updated: 2026-08-04
 1–3, 24 commands, byte-identical helps/outputs; branch `4gl-port`,
 since merged to main).
 
-**v4.0.6 feature sync completed 2026-08-04** against Go main `3d98700`
-(upstream v4.0.6 merge + the reviewed classpath-anchor design from PR
-#63). Ported, tested, and byte-parity-verified vs `bin/fglpkg-go`:
+**v4.0.6 feature sync completed 2026-08-04**, then extended the same
+day to upstream `056166e` (post-v4.0.6 follow-ups: PR #63 classpath
+anchor merged upstream; `fglpkg list` dependency tree ported as
+`list.4gl` — 114 checks, 31 byte-parity scenarios; #62/#64 added to
+the gap list). Ported, tested, and byte-parity-verified vs
+`bin/fglpkg-go`:
 
 - GIS-346 merged FGLLDPATH root end to end: new `genpkg.4gl`
   (PACKAGE parser), `materialize.4gl` (merged-root engine, clash
